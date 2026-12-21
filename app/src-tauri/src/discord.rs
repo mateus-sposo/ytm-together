@@ -44,7 +44,8 @@ pub struct Shown {
 }
 
 /// Converte o estado do player no que deve aparecer no Discord.
-pub fn desired(now: Option<&NowPlaying>, now_ms: i64) -> Desired {
+/// `friends` é quantos amigos estão na sala com você (0 = fora de sala).
+pub fn desired(now: Option<&NowPlaying>, friends: usize, now_ms: i64) -> Desired {
     let Some(np) = now else { return Desired::Clear };
     if np.is_ad {
         return Desired::Clear;
@@ -56,9 +57,14 @@ pub fn desired(now: Option<&NowPlaying>, now_ms: i64) -> Desired {
     } else {
         (None, None)
     };
+    let artist = match friends {
+        0 => np.artist.clone(),
+        1 => format!("{} · com 1 amigo", np.artist),
+        n => format!("{} · com {n} amigos", np.artist),
+    };
     Desired::Show(Shown {
         title: fit(&np.title),
-        artist: fit(&np.artist),
+        artist: fit(&artist),
         image_url: np
             .artwork_url
             .clone()
@@ -117,6 +123,8 @@ fn unix_ms() -> i64 {
 struct Slot {
     /// Estado mais recente ainda não visto pela thread.
     pending: Option<Option<NowPlaying>>,
+    /// Novo número de amigos na sala, se mudou.
+    friends: Option<usize>,
     shutdown: bool,
 }
 
@@ -154,6 +162,14 @@ impl Discord {
             self.shared.wake.notify_one();
         }
     }
+
+    /// Quantos amigos estão na sala com você (0 = fora de sala).
+    pub fn set_friends(&self, friends: usize) {
+        if let Ok(mut slot) = self.shared.slot.lock() {
+            slot.friends = Some(friends);
+            self.shared.wake.notify_one();
+        }
+    }
 }
 
 impl Drop for Discord {
@@ -175,13 +191,14 @@ fn run(client_id: &str, shared: &Shared) {
     let mut connected = false;
     let mut next_retry = Instant::now();
     let mut current: Option<NowPlaying> = None;
+    let mut friends = 0;
     let mut sent: Option<Desired> = None;
 
     loop {
         // Espera uma atualização, o pedido de encerrar ou o tempo de tentar de novo.
         {
             let Ok(mut slot) = shared.slot.lock() else { return };
-            if slot.pending.is_none() && !slot.shutdown {
+            if slot.pending.is_none() && slot.friends.is_none() && !slot.shutdown {
                 slot = match shared.wake.wait_timeout(slot, RETRY_EVERY) {
                     Ok((s, _)) => s,
                     Err(_) => return,
@@ -192,6 +209,9 @@ fn run(client_id: &str, shared: &Shared) {
             }
             if let Some(p) = slot.pending.take() {
                 current = p;
+            }
+            if let Some(f) = slot.friends.take() {
+                friends = f;
             }
         }
 
@@ -213,7 +233,7 @@ fn run(client_id: &str, shared: &Shared) {
             }
         }
 
-        let want = desired(current.as_ref(), unix_ms());
+        let want = desired(current.as_ref(), friends, unix_ms());
         if !needs_update(sent.as_ref(), &want) {
             continue;
         }
@@ -313,7 +333,7 @@ mod tests {
 
     #[test]
     fn playing_track_has_progress_bar() {
-        let d = desired(Some(&np(true, 10_000)), 1_000_000);
+        let d = desired(Some(&np(true, 10_000)), 0, 1_000_000);
         let s = shown(&d);
         assert_eq!(s.start_ms, Some(990_000));
         assert_eq!(s.end_ms, Some(990_000 + 213_000));
@@ -321,7 +341,7 @@ mod tests {
 
     #[test]
     fn paused_track_has_no_progress_bar() {
-        let d = desired(Some(&np(false, 10_000)), 1_000_000);
+        let d = desired(Some(&np(false, 10_000)), 0, 1_000_000);
         assert_eq!(shown(&d).start_ms, None);
     }
 
@@ -329,32 +349,40 @@ mod tests {
     fn ads_and_nothing_clear_the_status() {
         let mut ad = np(true, 0);
         ad.is_ad = true;
-        assert_eq!(desired(Some(&ad), 0), Desired::Clear);
-        assert_eq!(desired(None, 0), Desired::Clear);
+        assert_eq!(desired(Some(&ad), 0, 0), Desired::Clear);
+        assert_eq!(desired(None, 0, 0), Desired::Clear);
     }
 
     #[test]
     fn normal_progress_does_not_resend() {
         // 5 s depois, a posição avançou 5 s: o início calculado é o mesmo.
-        let a = desired(Some(&np(true, 10_000)), 1_000_000);
-        let b = desired(Some(&np(true, 15_000)), 1_005_000);
+        let a = desired(Some(&np(true, 10_000)), 0, 1_000_000);
+        let b = desired(Some(&np(true, 15_000)), 0, 1_005_000);
         assert!(!needs_update(Some(&a), &b));
     }
 
     #[test]
     fn seek_pause_and_track_change_resend() {
-        let a = desired(Some(&np(true, 10_000)), 1_000_000);
-        let seek = desired(Some(&np(true, 60_000)), 1_005_000);
-        let paused = desired(Some(&np(false, 15_000)), 1_005_000);
+        let a = desired(Some(&np(true, 10_000)), 0, 1_000_000);
+        let seek = desired(Some(&np(true, 60_000)), 0, 1_005_000);
+        let paused = desired(Some(&np(false, 15_000)), 0, 1_005_000);
         let mut other = np(true, 0);
         other.title = "Outra".into();
-        let other = desired(Some(&other), 1_005_000);
+        let other = desired(Some(&other), 0, 1_005_000);
         assert!(needs_update(Some(&a), &seek));
         assert!(needs_update(Some(&a), &paused));
         assert!(needs_update(Some(&a), &other));
         assert!(needs_update(None, &a));
         assert!(needs_update(Some(&a), &Desired::Clear));
         assert!(!needs_update(Some(&Desired::Clear), &Desired::Clear));
+    }
+
+    #[test]
+    fn room_shows_friend_count() {
+        let p = np(true, 0);
+        assert_eq!(shown(&desired(Some(&p), 0, 0)).artist, "Rick Astley");
+        assert_eq!(shown(&desired(Some(&p), 1, 0)).artist, "Rick Astley · com 1 amigo");
+        assert_eq!(shown(&desired(Some(&p), 3, 0)).artist, "Rick Astley · com 3 amigos");
     }
 
     #[test]
@@ -369,9 +397,9 @@ mod tests {
     fn rejects_non_https_or_long_image() {
         let mut p = np(true, 0);
         p.artwork_url = Some("http://inseguro/capa".into());
-        assert_eq!(shown(&desired(Some(&p), 0)).image_url, None);
+        assert_eq!(shown(&desired(Some(&p), 0, 0)).image_url, None);
         p.artwork_url = Some(format!("https://{}", "a".repeat(300)));
-        assert_eq!(shown(&desired(Some(&p), 0)).image_url, None);
+        assert_eq!(shown(&desired(Some(&p), 0, 0)).image_url, None);
     }
 
     #[test]

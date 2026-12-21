@@ -1,0 +1,17 @@
+[package]
+name = "server"
+description = "Servidor de salas do YTM Together"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "ytm-together-server"
+path = "src/main.rs"
+
+[dependencies]
+axum = { version = "0.8.9", features = ["ws"] }
+futures-util = "0.3.34"
+protocol = { path = "../protocol" }
+rand = "0.10.5"
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "sync", "net", "signal", "time"] }

@@ -1,10 +1,9 @@
-﻿[workspace]
+[workspace]
 resolver = "2"
 members = [
     "crates/protocol",
+    "crates/server",
     "app/src-tauri",
-    # Planejado (ver README, seção "Roteiro"):
-    # "crates/server",   # servidor de salas (axum + WebSocket)
 ]
 
 [workspace.package]

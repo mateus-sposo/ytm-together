@@ -1,14 +1,19 @@
-﻿// Sem janela de console no executável de release do Windows.
+// Sem janela de console no executável de release do Windows.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod discord;
 mod player;
+mod room;
 
 use std::sync::Mutex;
 
 use discord::Discord;
 use player::NowPlaying;
-use tauri::{Manager, RunEvent, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
+use protocol::ClientMessage;
+use room::{RoomState, RoomView, Target};
+use tauri::{
+    AppHandle, Manager, RunEvent, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
+};
 
 const YTM_URL: &str = "https://music.youtube.com/";
 const BRIDGE_JS: &str = include_str!("bridge.js");
@@ -23,6 +28,58 @@ struct AppState {
     now_playing: Mutex<Option<NowPlaying>>,
     /// `Option` para poder ser retirado e encerrado na saída do app.
     discord: Mutex<Option<Discord>>,
+    room: Mutex<RoomState>,
+}
+
+/// Se você é o host de uma sala, envia o estado do seu player aos amigos.
+fn share_with_room(app: &AppState, np: &NowPlaying) {
+    let Ok(mut room) = app.room.lock() else { return };
+    if !room.view.is_host {
+        return;
+    }
+    let Some(sent) = room::host_should_send(room.last_sent.as_ref(), np, room::unix_ms()) else {
+        return;
+    };
+    match room.send(room::set_playback_message(np)) {
+        Ok(()) => room.last_sent = Some(sent),
+        Err(e) => eprintln!("[sala] não consegui enviar o player: {e}"),
+    }
+}
+
+#[tauri::command]
+async fn room_create(app: AppHandle, server: String, name: String) -> Result<(), String> {
+    room::connect(app, server, ClientMessage::CreateRoom { name }).await
+}
+
+#[tauri::command]
+async fn room_join(app: AppHandle, server: String, code: String, name: String) -> Result<(), String> {
+    room::connect(app, server, ClientMessage::JoinRoom { code, name }).await
+}
+
+#[tauri::command]
+fn room_leave(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    {
+        let mut room = state.room.lock().map_err(|_| "estado corrompido")?;
+        // Avisa o servidor; se não der, só fecha a conexão.
+        if room.send(ClientMessage::LeaveRoom).is_err() {
+            room.disconnect();
+        }
+    }
+    room::push_view(&app);
+    room::push_target(&app, None);
+    if let Ok(discord) = state.discord.lock() {
+        if let Some(d) = discord.as_ref() {
+            d.set_friends(0);
+        }
+    }
+    Ok(())
+}
+
+/// Usado pelo `bridge.js` ao carregar a página, para recuperar a sala e o alvo.
+#[tauri::command]
+fn room_status(state: State<'_, AppState>) -> Result<(RoomView, Option<Target>), String> {
+    let room = state.room.lock().map_err(|_| "estado corrompido")?;
+    Ok((room.view.clone(), room.target.clone()))
 }
 
 /// Chamado pelo `bridge.js` quando a faixa, o play/pause ou a posição mudam.
@@ -39,6 +96,7 @@ fn player_update(
             d.update(Some(state.clone()));
         }
     }
+    share_with_room(&app, &state);
 
     let mut current = app.now_playing.lock().map_err(|_| "estado corrompido")?;
     let track_changed = current.as_ref().map_or(true, |c| {
@@ -99,7 +157,13 @@ fn main() {
             discord: Mutex::new(start_discord()),
             ..AppState::default()
         })
-        .invoke_handler(tauri::generate_handler![player_update])
+        .invoke_handler(tauri::generate_handler![
+            player_update,
+            room_create,
+            room_join,
+            room_leave,
+            room_status
+        ])
         .setup(|app| {
             let url = YTM_URL.parse().expect("URL fixa válida");
             WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url))
@@ -107,6 +171,12 @@ fn main() {
                 .inner_size(1280.0, 800.0)
                 .min_inner_size(800.0, 600.0)
                 .initialization_script(BRIDGE_JS)
+                // Os 3 primeiros são os padrões do wry; o autoplay deixa quem segue
+                // o host começar a tocar sem precisar clicar na página.
+                .additional_browser_args(
+                    "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection \
+                     --autoplay-policy=no-user-gesture-required",
+                )
                 .build()?;
             Ok(())
         })
@@ -119,6 +189,9 @@ fn main() {
             let state = handle.state::<AppState>();
             let discord = state.discord.lock().ok().and_then(|mut d| d.take());
             drop(discord);
+            if let Ok(mut room) = state.room.lock() {
+                room.disconnect();
+            };
         }
     });
 }

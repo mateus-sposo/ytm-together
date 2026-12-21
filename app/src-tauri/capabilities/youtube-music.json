@@ -6,5 +6,11 @@
   "remote": {
     "urls": ["https://music.youtube.com/*"]
   },
-  "permissions": ["allow-player-update"]
+  "permissions": [
+    "allow-player-update",
+    "allow-room-create",
+    "allow-room-join",
+    "allow-room-leave",
+    "allow-room-status"
+  ]
 }
