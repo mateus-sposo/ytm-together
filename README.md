@@ -12,7 +12,8 @@ Cliente desktop para o **YouTube Music**, feito em **Rust** com **Tauri 2**, com
 
 | Função | Status |
 |---|---|
-| Tocar o YouTube Music completo (login, playlists, Premium, recomendações) | 🔜 Planejado |
+| Tocar o YouTube Music completo (login, playlists, Premium, recomendações) | ✅ Fase 1 (login ainda não testado) |
+| Ler o player no Rust (faixa, artista, posição, play/pause, anúncios) | ✅ Fase 1 |
 | **Ouvir Juntos**: salas com código de convite e reprodução sincronizada | 🔜 Planejado |
 | Fila colaborativa ou fila pelo algoritmo do YouTube Music | 🔜 Planejado |
 | Chat e reações na sala | 🔜 Planejado |
@@ -72,10 +73,24 @@ ytm-together/
 ├─ crates/
 │  ├─ protocol/          # mensagens app ⇄ servidor (compartilhadas)  ✅
 │  └─ server/            # servidor de salas (axum + WebSocket)       🔜
-└─ app/                  # app Tauri 2                                🔜
-   ├─ src-tauri/         # backend Rust (player, room, discord)
-   └─ src/               # painéis extras (sala, chat) + bridge.js
+└─ app/
+   ├─ src-tauri/         # app Tauri 2                                ✅
+   │  ├─ src/main.rs     # janela com music.youtube.com + comandos
+   │  ├─ src/player.rs   # estado do player e validação dos dados
+   │  ├─ src/bridge.js   # script injetado que lê e controla o player
+   │  └─ capabilities/   # permite que music.youtube.com chame o app
+   └─ ui/                # painéis próprios (sala, chat)              🔜
 ```
+
+### Segurança da ponte
+
+O `bridge.js` roda dentro de `music.youtube.com`, que para o Tauri é uma origem **remota**.
+Por isso:
+
+- só os comandos listados em `build.rs` (`AppManifest`) existem para a página, e só os que
+  a capability `youtube-music` libera podem ser chamados;
+- todo dado vindo da página é validado no Rust (`NowPlaying::validate`): textos acima de
+  300 caracteres e IDs com caracteres inesperados são recusados com erro.
 
 ## 🛠️ Stack
 
@@ -90,17 +105,28 @@ Pré-requisitos no Windows:
 
 1. [Rust](https://rustup.rs) (toolchain MSVC) e Visual Studio Build Tools (C++)
 2. WebView2 (já vem no Windows 11)
-3. Node.js (para o frontend do Tauri)
+
+Rodar o app (a primeira compilação demora alguns minutos):
 
 ```powershell
-cargo test -p protocol
+cargo run -p ytm-together
 ```
 
-Os comandos para rodar o servidor e o app entram aqui quando esses módulos existirem.
+O terminal mostra o que o app lê do player, por exemplo:
+
+```
+[player] ▶ Sunflower — Post Malone e Swae Lee (0s / 161s) id=ApXoWvfEYVU
+```
+
+Rodar os testes:
+
+```powershell
+cargo test --workspace
+```
 
 ## 🗺️ Roteiro
 
-1. **Player:** Tauri carregando o YouTube Music, login, bridge.js lendo e controlando o player
+1. ✅ **Player:** Tauri carregando o YouTube Music, login, bridge.js lendo e controlando o player
 2. **Extras locais:** Discord Rich Presence, teclas de mídia, bandeja
 3. **Servidor de salas:** criar e entrar em sala, sincronizar play/pause/seek entre dois clientes
 4. **Fila colaborativa** e modo algoritmo

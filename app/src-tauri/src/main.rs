@@ -1,0 +1,86 @@
+﻿// Sem janela de console no executável de release do Windows.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod player;
+
+use std::sync::Mutex;
+
+use player::NowPlaying;
+use tauri::{State, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
+
+const YTM_URL: &str = "https://music.youtube.com/";
+const BRIDGE_JS: &str = include_str!("bridge.js");
+const APP_NAME: &str = "YTM Together";
+
+#[derive(Default)]
+struct AppState {
+    now_playing: Mutex<Option<NowPlaying>>,
+}
+
+/// Chamado pelo `bridge.js` quando a faixa, o play/pause ou a posição mudam.
+#[tauri::command]
+fn player_update(
+    state: NowPlaying,
+    window: WebviewWindow,
+    app: State<'_, AppState>,
+) -> Result<(), String> {
+    state.validate()?;
+
+    let mut current = app.now_playing.lock().map_err(|_| "estado corrompido")?;
+    let track_changed = current.as_ref().map_or(true, |c| {
+        c.video_id != state.video_id || c.title != state.title || c.is_ad != state.is_ad
+    });
+    let play_changed = current.as_ref().map_or(true, |c| c.playing != state.playing);
+
+    if track_changed || play_changed {
+        let icon = if state.playing { "▶" } else { "⏸" };
+        if state.is_ad {
+            println!("[player] anúncio ({}s)", state.duration_ms / 1000);
+        } else {
+            println!(
+                "[player] {icon} {} ({}s / {}s) id={}",
+                state.label(),
+                state.position_ms / 1000,
+                state.duration_ms / 1000,
+                state.video_id.as_deref().unwrap_or("?"),
+            );
+        }
+        let title = if state.is_ad {
+            format!("Anúncio · {APP_NAME}")
+        } else {
+            format!("{icon} {} · {APP_NAME}", state.label())
+        };
+        if let Err(e) = window.set_title(&title) {
+            eprintln!("[player] não consegui mudar o título da janela: {e}");
+        }
+    }
+
+    *current = Some(state);
+    Ok(())
+}
+
+fn main() {
+    tauri::Builder::default()
+        .manage(AppState::default())
+        .invoke_handler(tauri::generate_handler![player_update])
+        .setup(|app| {
+            let url = YTM_URL.parse().expect("URL fixa válida");
+            WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url))
+                .title(APP_NAME)
+                .inner_size(1280.0, 800.0)
+                .min_inner_size(800.0, 600.0)
+                .initialization_script(BRIDGE_JS)
+                .build()?;
+            Ok(())
+        })
+        .run(tauri::generate_context!())
+        .expect("erro ao iniciar o YTM Together");
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn bridge_calls_registered_command() {
+        assert!(super::BRIDGE_JS.contains("\"player_update\""));
+    }
+}
