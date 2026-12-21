@@ -33,6 +33,9 @@
     const meta = navigator.mediaSession && navigator.mediaSession.metadata;
     const v = video();
     if (!meta || !v || !meta.title) return null;
+    // Durante a troca de faixa o ID já é o novo, mas o título ainda é o antigo
+    // e a duração fica zerada. Espera o carregamento terminar.
+    if (!(v.duration > 0) || v.readyState < 1) return null;
     const art = (meta.artwork || []).slice(-1)[0];
     const ad = isAd();
     return {
@@ -44,6 +47,7 @@
       artwork_url: art ? clip(art.src) : null,
       playing: !v.paused,
       position_ms: Math.floor(v.currentTime * 1000),
+      // Transmissões ao vivo têm duração infinita, e Infinity viraria null no JSON.
       duration_ms: Number.isFinite(v.duration) ? Math.floor(v.duration * 1000) : 0,
     };
   };

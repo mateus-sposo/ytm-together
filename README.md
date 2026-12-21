@@ -12,7 +12,7 @@ Cliente desktop para o **YouTube Music**, feito em **Rust** com **Tauri 2**, com
 
 | Função | Status |
 |---|---|
-| Tocar o YouTube Music completo (login, playlists, Premium, recomendações) | ✅ Fase 1 (login ainda não testado) |
+| Tocar o YouTube Music completo (login, playlists, Premium, recomendações) | ✅ Fase 1 |
 | Ler o player no Rust (faixa, artista, posição, play/pause, anúncios) | ✅ Fase 1 |
 | **Ouvir Juntos**: salas com código de convite e reprodução sincronizada | 🔜 Planejado |
 | Fila colaborativa ou fila pelo algoritmo do YouTube Music | 🔜 Planejado |
