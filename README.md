@@ -17,7 +17,8 @@ Cliente desktop para o **YouTube Music**, feito em **Rust** com **Tauri 2**, com
 | **Ouvir Juntos**: salas com código de convite e reprodução sincronizada | 🔜 Planejado |
 | Fila colaborativa ou fila pelo algoritmo do YouTube Music | 🔜 Planejado |
 | Chat e reações na sala | 🔜 Planejado |
-| **Discord Rich Presence** ("Ouvindo *X* com 3 amigos") | 🔜 Planejado |
+| **Discord Rich Presence** ("Ouvindo *X*") | ✅ Fase 2 |
+| Discord Rich Presence nas salas ("Ouvindo *X* com 3 amigos") | 🔜 Planejado |
 | Teclas de mídia, atalhos globais e ícone na bandeja | 🔜 Planejado |
 
 ## 🧭 Como funciona
@@ -60,10 +61,19 @@ O formato das mensagens está em [`crates/protocol`](crates/protocol/src/lib.rs)
 
 ### Discord Rich Presence
 
-O backend conversa com o cliente do Discord aberto no PC (IPC local) e mostra:
+O backend conversa com o cliente do Discord aberto no PC (IPC local, `src/discord.rs`) e mostra
+**"Ouvindo *Música*"**, com o artista, a capa, a barra de tempo e um botão
+**"Ouvir no YouTube Music"**. Pausado, mostra "⏸ Pausado"; durante anúncios, o status some.
 
-- Fora de sala: **"Ouvindo *Música* — *Artista*"** com a barra de tempo.
-- Em sala: **"Ouvindo *Música* com 3 amigos"**, com um botão opcional para entrar na sala.
+- A conexão roda numa thread própria que guarda só o estado mais recente do player: um
+  Discord fechado ou lento nunca trava o app, e a memória usada não cresce.
+- Com o Discord fechado, o app tenta conectar de novo a cada 15 s.
+- O Discord limita a frequência de atualizações, então o status só é reenviado quando muda a
+  faixa, o play/pause ou quando há um salto de mais de 2 s na posição.
+- O ID do aplicativo no Discord fica em `DISCORD_CLIENT_ID` (`main.rs`) e pode ser trocado
+  com a variável de ambiente `YTM_DISCORD_CLIENT_ID`.
+
+Nas salas (fase 3), o status vai mostrar **"Ouvindo *Música* com 3 amigos"**.
 
 ## 🗂️ Estrutura
 
@@ -77,6 +87,7 @@ ytm-together/
    ├─ src-tauri/         # app Tauri 2                                ✅
    │  ├─ src/main.rs     # janela com music.youtube.com + comandos
    │  ├─ src/player.rs   # estado do player e validação dos dados
+   │  ├─ src/discord.rs  # Discord Rich Presence (thread própria)
    │  ├─ src/bridge.js   # script injetado que lê e controla o player
    │  └─ capabilities/   # permite que music.youtube.com chame o app
    └─ ui/                # painéis próprios (sala, chat)              🔜
@@ -127,7 +138,7 @@ cargo test --workspace
 ## 🗺️ Roteiro
 
 1. ✅ **Player:** Tauri carregando o YouTube Music, login, bridge.js lendo e controlando o player
-2. **Extras locais:** Discord Rich Presence, teclas de mídia, bandeja
+2. 🟡 **Extras locais:** ✅ Discord Rich Presence · 🔜 teclas de mídia, bandeja
 3. **Servidor de salas:** criar e entrar em sala, sincronizar play/pause/seek entre dois clientes
 4. **Fila colaborativa** e modo algoritmo
 5. **Polimento:** chat, votação para pular, tratamento de anúncios e regiões, instalador

@@ -1,20 +1,28 @@
 ﻿// Sem janela de console no executável de release do Windows.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod discord;
 mod player;
 
 use std::sync::Mutex;
 
+use discord::Discord;
 use player::NowPlaying;
-use tauri::{State, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
+use tauri::{Manager, RunEvent, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 
 const YTM_URL: &str = "https://music.youtube.com/";
 const BRIDGE_JS: &str = include_str!("bridge.js");
 const APP_NAME: &str = "YTM Together";
 
+/// ID do aplicativo "YTM Together" no Discord Developer Portal (não é segredo).
+/// Pode ser trocado em tempo de execução com a variável YTM_DISCORD_CLIENT_ID.
+const DISCORD_CLIENT_ID: &str = "1584464997348806780";
+
 #[derive(Default)]
 struct AppState {
     now_playing: Mutex<Option<NowPlaying>>,
+    /// `Option` para poder ser retirado e encerrado na saída do app.
+    discord: Mutex<Option<Discord>>,
 }
 
 /// Chamado pelo `bridge.js` quando a faixa, o play/pause ou a posição mudam.
@@ -25,6 +33,12 @@ fn player_update(
     app: State<'_, AppState>,
 ) -> Result<(), String> {
     state.validate()?;
+
+    if let Ok(discord) = app.discord.lock() {
+        if let Some(d) = discord.as_ref() {
+            d.update(Some(state.clone()));
+        }
+    }
 
     let mut current = app.now_playing.lock().map_err(|_| "estado corrompido")?;
     let track_changed = current.as_ref().map_or(true, |c| {
@@ -59,9 +73,32 @@ fn player_update(
     Ok(())
 }
 
+fn discord_client_id() -> Option<String> {
+    let id = std::env::var("YTM_DISCORD_CLIENT_ID").unwrap_or_else(|_| DISCORD_CLIENT_ID.to_owned());
+    let id = id.trim();
+    (!id.is_empty() && id.chars().all(|c| c.is_ascii_digit())).then(|| id.to_owned())
+}
+
+fn start_discord() -> Option<Discord> {
+    let Some(id) = discord_client_id() else {
+        println!("[discord] desativado: YTM_DISCORD_CLIENT_ID inválido");
+        return None;
+    };
+    match Discord::start(id) {
+        Ok(d) => Some(d),
+        Err(e) => {
+            eprintln!("[discord] não consegui iniciar: {e}");
+            None
+        }
+    }
+}
+
 fn main() {
-    tauri::Builder::default()
-        .manage(AppState::default())
+    let app = tauri::Builder::default()
+        .manage(AppState {
+            discord: Mutex::new(start_discord()),
+            ..AppState::default()
+        })
         .invoke_handler(tauri::generate_handler![player_update])
         .setup(|app| {
             let url = YTM_URL.parse().expect("URL fixa válida");
@@ -73,8 +110,17 @@ fn main() {
                 .build()?;
             Ok(())
         })
-        .run(tauri::generate_context!())
+        .build(tauri::generate_context!())
         .expect("erro ao iniciar o YTM Together");
+
+    app.run(|handle, event| {
+        if let RunEvent::Exit = event {
+            // Limpa o status no Discord e espera a thread terminar.
+            let state = handle.state::<AppState>();
+            let discord = state.discord.lock().ok().and_then(|mut d| d.take());
+            drop(discord);
+        }
+    });
 }
 
 #[cfg(test)]
