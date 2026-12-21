@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-room-enqueue"
+description = "Enables the room_enqueue command without any pre-configured scope."
+commands.allow = ["room_enqueue"]
+
+[[permission]]
+identifier = "deny-room-enqueue"
+description = "Denies the room_enqueue command without any pre-configured scope."
+commands.deny = ["room_enqueue"]

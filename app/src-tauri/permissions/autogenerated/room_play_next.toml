@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-room-play-next"
+description = "Enables the room_play_next command without any pre-configured scope."
+commands.allow = ["room_play_next"]
+
+[[permission]]
+identifier = "deny-room-play-next"
+description = "Denies the room_play_next command without any pre-configured scope."
+commands.deny = ["room_play_next"]

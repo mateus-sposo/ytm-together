@@ -5,6 +5,16 @@
 (() => {
   if (window.top !== window.self || window.__ytmTogether) return;
 
+  // O YouTube Music pede confirmação ("Sair do site?") antes de sair da página,
+  // o que travava a troca de faixa da sala. Este script roda antes dos scripts
+  // da página, então impede que eles registrem esse aviso.
+  const addListener = EventTarget.prototype.addEventListener;
+  EventTarget.prototype.addEventListener = function (type, listener, options) {
+    if (type === "beforeunload" && this === window) return;
+    return addListener.call(this, type, listener, options);
+  };
+  Object.defineProperty(window, "onbeforeunload", { get: () => null, set: () => {}, configurable: false });
+
   const invoke = (cmd, args) => window.__TAURI_INTERNALS__.invoke(cmd, args);
   const log = (...a) => console.log("[ytm-together]", ...a);
 
@@ -34,6 +44,12 @@
     return m ? m[1] : null;
   };
 
+  // Playlist ou mix da página atual (`list=`), para quem segue abrir a mesma lista.
+  const listId = () => {
+    const list = new URLSearchParams(location.search).get("list");
+    return list && /^[\w-]{1,64}$/.test(list) ? list : null;
+  };
+
   const snapshot = () => {
     const meta = navigator.mediaSession && navigator.mediaSession.metadata;
     const v = video();
@@ -45,6 +61,7 @@
     const ad = isAd();
     return {
       video_id: ad ? null : videoId(),
+      list_id: ad ? null : listId(),
       is_ad: ad,
       title: clip(meta.title),
       artist: clip(meta.artist),
@@ -77,18 +94,34 @@
     }
   };
 
-  // ------------------------------------------------- seguir o host (membros)
+  // ------------------------------------------------- seguir a sala
 
-  let room = { connected: false, code: null, members: [], is_host: false, error: null };
+  let room = {
+    connected: false,
+    code: null,
+    members: [],
+    is_host: false,
+    can_control: false,
+    mode: "host",
+    queue: [],
+    error: null,
+  };
   let target = null; // { video_id, duration_ms, playing, position_ms, at_local_ms, ... }
 
   const DRIFT_MS = 1500; // diferença tolerada antes de corrigir a posição
   const NAV_RETRY_MS = 15000; // espera antes de tentar abrir a mesma faixa de novo
+  const CONVERGE_MS = 15000; // tempo para chegar a um alvo novo (recarregar, carregar)
+
+  // Quem pode controlar aplica cada alvo novo uma vez e depois para de forçar,
+  // para não desfazer o que a própria pessoa faz no player. Quem não pode
+  // controlar é sempre puxado de volta para o alvo.
+  let follow = { key: null, converged: false, deadline: 0 };
+  const targetKey = (t) => (t ? [t.video_id, t.playing, t.position_ms, t.at_local_ms].join("|") : null);
 
   const expectedPosition = (t) =>
     t.playing ? t.position_ms + Math.max(0, Date.now() - t.at_local_ms) : t.position_ms;
 
-  const navigateTo = (id) => {
+  const navigateTo = (id, list) => {
     // A navegação recarrega a página, então a última tentativa fica guardada
     // na sessionStorage para não entrar em loop se a faixa não abrir.
     let lastNav = null;
@@ -97,19 +130,74 @@
     } catch (_) {}
     if (lastNav && lastNav.id === id && Date.now() - lastNav.at < NAV_RETRY_MS) return;
     sessionStorage.setItem("ytmt.nav", JSON.stringify({ id, at: Date.now() }));
-    log("abrindo a faixa do host", id);
-    location.href = "https://music.youtube.com/watch?v=" + encodeURIComponent(id);
+    log("abrindo a faixa da sala", id, list || "");
+    let url = "https://music.youtube.com/watch?v=" + encodeURIComponent(id);
+    if (list) url += "&list=" + encodeURIComponent(list);
+    location.href = url;
   };
 
+  // Os mixes do YouTube Music são gerados por janela: se cada um seguisse o
+  // próprio "a seguir", cada um iria para uma música diferente. Quem não é o
+  // host para um instante antes do fim e espera a próxima faixa da sala.
+  const HOLD_BEFORE_END_MS = 2000; // o YouTube Music troca um pouco antes do fim real
+  const HOLD_MAX_MS = 20000; // se a próxima não chegar, segue o próprio mix
+  let hold = null; // { id, since, released }
+
+  // Só espera enquanto a sala ainda está nessa faixa; quando a próxima chega,
+  // o reconcile abre a nova.
+  const holding = () =>
+    !!hold &&
+    !hold.released &&
+    hold.id === videoId() &&
+    !!target &&
+    target.video_id === hold.id &&
+    Date.now() - hold.since < HOLD_MAX_MS;
+
+  const holdAtEnd = () => {
+    if (!room.code || room.is_host || !target || isAd()) return;
+    const v = video();
+    const id = videoId();
+    if (!v || !id || id !== target.video_id || !Number.isFinite(v.duration)) return;
+    if (hold && hold.id === id) {
+      if (!hold.released && Date.now() - hold.since >= HOLD_MAX_MS) {
+        hold.released = true;
+        log("a próxima da sala não chegou; seguindo o próprio mix");
+        v.play().catch(() => {});
+      }
+      if (hold.released || v.paused) return;
+    }
+    const left = (v.duration - v.currentTime) * 1000;
+    if (left > HOLD_BEFORE_END_MS) return;
+    v.pause();
+    if (!hold || hold.id !== id) {
+      hold = { id, since: Date.now(), released: false };
+      log("fim da faixa: esperando a próxima da sala");
+    }
+  };
+  // `timeupdate` não sobe pelo DOM, mas a captura no documento o recebe.
+  document.addEventListener("timeupdate", holdAtEnd, true);
+
   const reconcile = () => {
-    if (!room.code || room.is_host || !target || !target.video_id) return;
-    if (isAd()) return; // espera o anúncio acabar
+    if (!room.code || !target || !target.video_id) return;
+    if (holding()) return; // esperando a próxima faixa da sala
+    holdAtEnd();
+    const enforce = !room.can_control;
+    if (!enforce && follow.converged) return;
+    if (isAd()) {
+      // Espera o anúncio acabar, sem contar esse tempo.
+      follow.deadline = Math.max(follow.deadline, Date.now() + 5000);
+      return;
+    }
+    if (!enforce && Date.now() > follow.deadline) {
+      follow.converged = true; // desistiu: a pessoa está no controle
+      return;
+    }
     const expected = expectedPosition(target);
 
     if (videoId() !== target.video_id) {
-      // Se a faixa do host está acabando, a próxima já vai chegar: não volta nela.
+      // Se a faixa da sala está acabando, a próxima já vai chegar: não volta nela.
       const ending = target.duration_ms > 0 && expected >= target.duration_ms - 3000;
-      if (!ending) navigateTo(target.video_id);
+      if (!ending) navigateTo(target.video_id, target.list_id);
       return;
     }
 
@@ -121,9 +209,12 @@
       v.pause();
     }
     const current = v.currentTime * 1000;
-    if (Math.abs(current - expected) > DRIFT_MS) {
+    const drift = Math.abs(current - expected);
+    if (drift > DRIFT_MS) {
       const max = Number.isFinite(v.duration) ? v.duration * 1000 - 500 : expected;
       v.currentTime = Math.max(0, Math.min(expected, max)) / 1000;
+    } else if (v.paused === !target.playing) {
+      follow.converged = true;
     }
   };
 
@@ -178,6 +269,70 @@
     return i;
   };
 
+  // -------------------------------------------------------- fila
+
+  // Aceita link do YouTube Music/YouTube ou o ID puro.
+  const parseVideoId = (text) => {
+    const s = (text || "").trim();
+    if (/^[\w-]{11}$/.test(s)) return s;
+    const m = /(?:[?&]v=|youtu\.be\/|\/shorts\/|\/embed\/)([\w-]{11})/.exec(s);
+    return m ? m[1] : null;
+  };
+
+  const decodeEntities = (s) =>
+    s.replace(/&(#x[0-9a-f]+|#\d+|amp|quot|lt|gt|apos);/gi, (_, e) => {
+      const named = { amp: "&", quot: '"', lt: "<", gt: ">", apos: "'" };
+      if (named[e.toLowerCase()]) return named[e.toLowerCase()];
+      const code = e[1].toLowerCase() === "x" ? parseInt(e.slice(2), 16) : parseInt(e.slice(1), 10);
+      return Number.isFinite(code) ? String.fromCodePoint(code) : "";
+    });
+
+  // Nome e artista vêm das metatags da própria página da música (mesma origem).
+  // A duração só é conhecida quando a música toca.
+  const fetchTrack = async (id) => {
+    const r = await fetch("/watch?v=" + encodeURIComponent(id), { credentials: "omit" });
+    if (!r.ok) throw new Error("não consegui abrir essa música");
+    const html = await r.text();
+    const meta = (prop) => {
+      const m = new RegExp('<meta property="' + prop + '" content="([^"]*)"').exec(html);
+      return m ? decodeEntities(m[1]).trim() : "";
+    };
+    const title = meta("og:title");
+    const artist = meta("og:description");
+    if (!title || (title === "YouTube Music" && !artist)) throw new Error("não encontrei essa música");
+    return { video_id: id, title: clip(title), artist: clip(artist), duration_ms: 0 };
+  };
+
+  // "Tocar a seguir" e "Adicionar à fila" do próprio YouTube Music também vão
+  // para a fila da sala, para todos verem. A ação normal do site continua.
+  const queueAddFromMenu = (event) => {
+    if (!room.code) return;
+    const item = event
+      .composedPath()
+      .find((n) => n && n.tagName && /MENU-SERVICE-ITEM-RENDERER$/.test(n.tagName));
+    if (!item) return;
+    const data = item.data || (item.__data && item.__data.data);
+    const endpoint = data && data.serviceEndpoint && data.serviceEndpoint.queueAddEndpoint;
+    if (!endpoint) return;
+    const queued = endpoint.queueTarget || {};
+    const next = endpoint.queueInsertPosition === "INSERT_AFTER_CURRENT_VIDEO";
+    if (!queued.videoId || !/^[\w-]{1,32}$/.test(queued.videoId)) {
+      if (ui) ui.setStatus("Na fila da sala entram só músicas, não álbuns ou playlists", true);
+      return;
+    }
+    fetchTrack(queued.videoId)
+      .then((track) => invoke("room_enqueue", { track, next }).then(() => track))
+      .then((track) => {
+        log(next ? "tocar a seguir na sala:" : "na fila da sala:", track.title);
+        if (ui) ui.setStatus(`"${track.title}" ${next ? "toca a seguir" : "entrou na fila"} da sala`);
+      })
+      .catch((e) => {
+        console.warn("[ytm-together]", e);
+        if (ui) ui.setStatus(String(e && e.message ? e.message : e), true);
+      });
+  };
+  document.addEventListener("click", queueAddFromMenu, true);
+
   let ui = null;
 
   const buildPanel = () => {
@@ -205,7 +360,9 @@
       right: "20px",
       bottom: "140px",
       zIndex: "10000",
-      width: "290px",
+      width: "320px",
+      maxHeight: "calc(100vh - 180px)",
+      overflowY: "auto",
       padding: "16px",
       borderRadius: "14px",
       background: "#121212",
@@ -246,9 +403,37 @@
     const codeLabel = el("div", { fontSize: "26px", fontWeight: "700", letterSpacing: "3px", margin: "4px 0" });
     const copy = el("button", ghostButton, "Copiar código");
     const role = el("div", { color: "#aaa", margin: "6px 0" });
-    const members = el("ul", { listStyle: "none", padding: "0", margin: "6px 0", maxHeight: "180px", overflowY: "auto" });
-    const leave = el("button", ghostButton, "Sair da sala");
-    inView.append(codeLabel, copy, role, members, leave);
+
+    // Quem controla (o host escolhe)
+    const modeRow = el("div", { display: "flex", gap: "6px", margin: "4px 0" });
+    const pill = { ...ghostButton, width: "50%", fontSize: "13px", padding: "7px" };
+    const modeHost = el("button", pill, "Só o host");
+    const modeAll = el("button", pill, "Todos");
+    modeRow.append(modeHost, modeAll);
+    const modeBox = el("div");
+    modeBox.append(el("div", { color: "#aaa", fontSize: "12px", marginTop: "8px" }, "Quem controla a música"), modeRow);
+
+    const members = el("ul", { listStyle: "none", padding: "0", margin: "6px 0", maxHeight: "150px", overflowY: "auto" });
+
+    // Fila
+    const queueTitle = el("div", { fontWeight: "700", marginTop: "12px" }, "Fila");
+    const queueEmpty = el(
+      "div",
+      { color: "#888", fontSize: "12px", margin: "4px 0" },
+      "Vazia: a sala segue o \"a seguir\" do host."
+    );
+    const queueList = el("ol", { padding: "0 0 0 20px", margin: "6px 0", maxHeight: "200px", overflowY: "auto" });
+    const link = input("Cole o link de uma música", null, "");
+    const enqueue = el("button", buttonStyle, "Adicionar à fila");
+    const playNext = el("button", ghostButton, "⏭ Tocar a próxima da fila");
+    const hint = el(
+      "div",
+      { color: "#888", fontSize: "11px" },
+      "No YouTube Music: ⋮ na música → Compartilhar → Copiar link."
+    );
+
+    const leave = el("button", { ...ghostButton, marginTop: "12px" }, "Sair da sala");
+    inView.append(codeLabel, copy, role, modeBox, members, queueTitle, queueEmpty, queueList, playNext, link, enqueue, hint, leave);
 
     panel.append(title, outView, inView, status);
     document.body.append(toggle, panel);
@@ -294,8 +479,55 @@
       );
     });
 
-    ui = { toggle, outView, inView, codeLabel, role, members, setStatus };
+    const report_ = (p) => p.catch((e) => setStatus(String(e), true));
+    modeHost.addEventListener("click", () => report_(invoke("room_set_mode", { mode: "host" })));
+    modeAll.addEventListener("click", () => report_(invoke("room_set_mode", { mode: "everyone" })));
+    playNext.addEventListener("click", () => report_(invoke("room_play_next")));
+    enqueue.addEventListener("click", async () => {
+      const id = parseVideoId(link.value);
+      if (!id) {
+        setStatus("Link inválido: cole o link de uma música do YouTube Music", true);
+        return;
+      }
+      enqueue.disabled = true;
+      setStatus("Buscando a música...");
+      try {
+        const track = await fetchTrack(id);
+        await invoke("room_enqueue", { track });
+        link.value = "";
+        setStatus(`"${track.title}" entrou na fila`);
+      } catch (e) {
+        setStatus(String(e && e.message ? e.message : e), true);
+      } finally {
+        enqueue.disabled = false;
+      }
+    });
+
+    ui = { toggle, outView, inView, codeLabel, role, modeBox, modeHost, modeAll, members, queueEmpty, queueList, playNext, setStatus };
     render();
+  };
+
+  const queueItem = (item) => {
+    const li = el("li", { padding: "4px 0", fontSize: "13px" });
+    const text = el("span");
+    text.append(
+      el("span", { fontWeight: "600" }, item.track.title),
+      el("span", { color: "#aaa" }, (item.track.artist ? " — " + item.track.artist : "") + " · por " + item.added_by_name)
+    );
+    li.append(text);
+    if (item.added_by === room.you || room.is_host) {
+      const remove = el(
+        "button",
+        { marginLeft: "6px", border: "none", background: "none", color: "#ff6b6b", cursor: "pointer", fontSize: "13px" },
+        "✕"
+      );
+      remove.title = "Tirar da fila";
+      remove.addEventListener("click", () =>
+        invoke("room_remove", { itemId: item.id }).catch((e) => ui.setStatus(String(e), true))
+      );
+      li.append(remove);
+    }
+    return li;
   };
 
   const render = () => {
@@ -308,28 +540,54 @@
     if (!inRoom) return;
 
     ui.codeLabel.textContent = room.code;
+    const everyone = room.mode === "everyone";
     ui.role.textContent = room.is_host
-      ? "Você é o host: todos ouvem o que você tocar."
-      : "Seguindo o host. Ele controla a música.";
+      ? everyone
+        ? "Você é o host. Todos podem trocar, pausar e pular."
+        : "Você é o host: todos ouvem o que você tocar."
+      : everyone
+        ? "Todos controlam: você pode trocar, pausar e pular."
+        : "Seguindo o host. Ele controla a música.";
+
+    // Só o host muda o modo; os outros veem qual está valendo.
+    for (const [btn, on] of [
+      [ui.modeHost, !everyone],
+      [ui.modeAll, everyone],
+    ]) {
+      btn.style.background = on ? "#fff" : "#333";
+      btn.style.color = on ? "#000" : "#fff";
+      btn.disabled = !room.is_host;
+      btn.style.cursor = room.is_host ? "pointer" : "default";
+    }
+
     ui.members.replaceChildren(
       ...room.members.map((m) => {
         const you = m.id === room.you ? " (você)" : "";
         return el("li", { padding: "4px 0" }, `${m.is_host ? "👑 " : "🎧 "}${m.name}${you}`);
       })
     );
+
+    const queue = room.queue || [];
+    ui.queueEmpty.style.display = queue.length ? "none" : "block";
+    ui.queueList.replaceChildren(...queue.map(queueItem));
+    ui.playNext.style.display = room.can_control && queue.length ? "block" : "none";
   };
 
   // ------------------------------------------------- chamados pelo Rust
 
   window.__ytmTogether = {
     onRoom(view) {
-      const becameHost = view && view.is_host && !room.is_host;
+      const gotControl = view && view.can_control && !room.can_control;
       room = view || room;
-      if (becameHost) last = null; // força o envio imediato do player
+      if (gotControl) last = null; // força o envio imediato do player
       render();
     },
     onTarget(t) {
       target = t;
+      const key = targetKey(t);
+      if (key !== follow.key) {
+        follow = { key, converged: false, deadline: Date.now() + CONVERGE_MS };
+      }
       if (t) reconcile();
     },
     snapshot,

@@ -18,6 +18,9 @@ pub struct NowPlaying {
     pub playing: bool,
     pub position_ms: u64,
     pub duration_ms: u64,
+    /// Playlist ou mix em que a faixa está tocando (`list=` do endereço).
+    #[serde(default)]
+    pub list_id: Option<String>,
 }
 
 impl NowPlaying {
@@ -41,6 +44,11 @@ impl NowPlaying {
             let ok = !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
             if !ok {
                 return Err(format!("video_id inválido: {id:?}"));
+            }
+        }
+        if let Some(list) = &self.list_id {
+            if !protocol::is_valid_youtube_id(list, 64) {
+                return Err(format!("list_id inválido: {list:?}"));
             }
         }
         if self.title.trim().is_empty() {
@@ -74,6 +82,7 @@ mod tests {
             playing: true,
             position_ms: 1_000,
             duration_ms: 213_000,
+            list_id: None,
         }
     }
 

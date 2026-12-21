@@ -146,10 +146,26 @@ async fn client(socket: WebSocket, server: Server) {
 #[tokio::main]
 async fn main() -> std::io::Result<()> {
     let addr = std::env::var("YTM_SERVER_ADDR").unwrap_or_else(|_| DEFAULT_ADDR.to_owned());
+    let server = Server::default();
+
+    // Avança a fila das salas quando a música acaba. A tarefa vive enquanto o
+    // processo do servidor estiver no ar.
+    let ticker = server.clone();
+    tokio::spawn(async move {
+        let mut every = tokio::time::interval(std::time::Duration::from_millis(500));
+        loop {
+            every.tick().await;
+            let out = ticker.rooms.lock().expect("lock das salas").tick(now_ms());
+            if !out.is_empty() {
+                ticker.deliver(out);
+            }
+        }
+    });
+
     let app = Router::new()
         .route("/", get(|| async { "YTM Together: servidor de salas no ar" }))
         .route("/ws", get(ws_handler))
-        .with_state(Server::default());
+        .with_state(server);
 
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     println!("[server] escutando em {addr}");

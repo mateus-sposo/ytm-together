@@ -11,6 +11,10 @@
     "allow-room-create",
     "allow-room-join",
     "allow-room-leave",
-    "allow-room-status"
+    "allow-room-status",
+    "allow-room-set-mode",
+    "allow-room-enqueue",
+    "allow-room-remove",
+    "allow-room-play-next"
   ]
 }

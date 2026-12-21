@@ -45,18 +45,28 @@ pub struct Track {
     pub title: String,
     pub artist: String,
     pub duration_ms: u64,
+    /// Playlist ou mix em que a faixa está tocando (`list=` do endereço), para
+    /// quem segue abrir a faixa dentro da mesma lista.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub list_id: Option<String>,
+}
+
+/// IDs do YouTube: letras, números, `-` e `_`.
+pub fn is_valid_youtube_id(id: &str, max_len: usize) -> bool {
+    !id.is_empty()
+        && id.len() <= max_len
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 impl Track {
     pub fn validate(&self) -> Result<(), String> {
-        let id_ok = !self.video_id.is_empty()
-            && self.video_id.len() <= 32
-            && self
-                .video_id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
-        if !id_ok {
+        if !is_valid_youtube_id(&self.video_id, 32) {
             return Err("video_id inválido".into());
+        }
+        if let Some(list) = &self.list_id {
+            if !is_valid_youtube_id(list, 64) {
+                return Err("list_id inválido".into());
+            }
         }
         for (field, text) in [("title", &self.title), ("artist", &self.artist)] {
             if text.chars().count() > MAX_TRACK_TEXT_CHARS {
@@ -109,6 +119,30 @@ pub struct Member {
     pub is_host: bool,
 }
 
+/// Quem pode mudar a música da sala.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ControlMode {
+    /// Só o host troca, pausa e pula; os outros seguem.
+    #[default]
+    Host,
+    /// Qualquer membro pode trocar, pausar e pular.
+    Everyone,
+}
+
+/// Máximo de músicas na fila de uma sala.
+pub const MAX_QUEUE: usize = 100;
+
+/// Uma música na fila colaborativa.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueueItem {
+    /// ID do item na fila (não da música): a mesma música pode entrar duas vezes.
+    pub id: u64,
+    pub track: Track,
+    pub added_by: MemberId,
+    pub added_by_name: String,
+}
+
 /// Cliente -> servidor.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -116,12 +150,25 @@ pub enum ClientMessage {
     CreateRoom { name: String },
     JoinRoom { code: String, name: String },
     LeaveRoom,
-    /// Só o host: estado atual do player dele.
+    /// Estado atual do player de quem pode controlar (host, ou todos no modo `Everyone`).
     SetPlayback {
         track: Option<Track>,
         playing: bool,
         position_ms: u64,
     },
+    /// Só o host.
+    SetMode { mode: ControlMode },
+    /// Qualquer membro adiciona uma música ao fim da fila.
+    Enqueue {
+        track: Track,
+        /// `true`: entra na frente ("Tocar a seguir"); `false`: no fim.
+        #[serde(default)]
+        next: bool,
+    },
+    /// Quem adicionou o item, ou o host.
+    RemoveFromQueue { item_id: u64 },
+    /// Quem pode controlar: toca agora a próxima música da fila.
+    PlayNext,
     Chat { text: String },
     /// Sincronização de relógio estilo NTP.
     Ping { client_sent: i64 },
@@ -136,10 +183,18 @@ pub enum ServerMessage {
         you: MemberId,
         members: Vec<Member>,
         playback: Playback,
+        mode: ControlMode,
+        queue: Vec<QueueItem>,
     },
     RoomLeft,
     MembersChanged { members: Vec<Member> },
-    PlaybackChanged { playback: Playback },
+    /// `by` é quem mudou; `None` quando foi o servidor (fila avançou sozinha).
+    PlaybackChanged {
+        playback: Playback,
+        by: Option<MemberId>,
+    },
+    ModeChanged { mode: ControlMode },
+    QueueChanged { queue: Vec<QueueItem> },
     Chat { from: MemberId, name: String, text: String },
     Pong { client_sent: i64, server_time: ServerMillis },
     Error { message: String },
@@ -238,6 +293,7 @@ mod tests {
             title: "Never Gonna Give You Up".into(),
             artist: "Rick Astley".into(),
             duration_ms: 213_000,
+            list_id: Some("RDAMVMdQw4w9WgXcQ".into()),
         }
     }
 
@@ -313,6 +369,12 @@ mod tests {
         let mut t = track();
         t.title = "a".repeat(MAX_TRACK_TEXT_CHARS + 1);
         assert!(t.validate().is_err());
+        let mut t = track();
+        t.list_id = Some("PL&x=1".into());
+        assert!(t.validate().is_err());
+        // Faixa sem lista (ex.: adicionada à fila por link) também vale.
+        let t: Track = serde_json::from_str(r#"{"video_id":"abc","title":"T","artist":"A","duration_ms":0}"#).unwrap();
+        assert_eq!(t.list_id, None);
     }
 
     #[test]

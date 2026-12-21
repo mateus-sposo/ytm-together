@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-room-remove"
+description = "Enables the room_remove command without any pre-configured scope."
+commands.allow = ["room_remove"]
+
+[[permission]]
+identifier = "deny-room-remove"
+description = "Denies the room_remove command without any pre-configured scope."
+commands.deny = ["room_remove"]

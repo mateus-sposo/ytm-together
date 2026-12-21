@@ -321,6 +321,7 @@ mod tests {
             playing,
             position_ms,
             duration_ms: 213_000,
+            list_id: None,
         }
     }
 

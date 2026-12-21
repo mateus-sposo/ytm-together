@@ -16,7 +16,8 @@ Cliente desktop para o **YouTube Music**, feito em **Rust** com **Tauri 2**, com
 | Ler o player no Rust (faixa, artista, posição, play/pause, anúncios) | ✅ Fase 1 |
 | **Ouvir Juntos**: salas com código de convite e reprodução sincronizada (o host controla) | ✅ Fase 3 |
 | Sala seguindo o algoritmo do YouTube Music do host | ✅ Fase 3 |
-| Fila colaborativa (todos adicionam músicas) | 🔜 Planejado |
+| Fila colaborativa (link ou "Tocar a seguir" do YouTube Music) | ✅ Fase 4 |
+| Modo "todos controlam" (qualquer um troca, pausa e pula) | ✅ Fase 4 |
 | Chat e reações na sala | 🔜 Planejado |
 | **Discord Rich Presence** ("Ouvindo *X*") | ✅ Fase 2 |
 | Discord Rich Presence nas salas ("Ouvindo *X* com 3 amigos") | ✅ Fase 3 |
@@ -52,7 +53,20 @@ Assim, tudo o que o site oferece funciona sem depender de APIs não oficiais.
   play/pause ou quando há um salto de mais de 2 s. A próxima música vem do "a seguir" do
   YouTube Music do host, então a sala ouve as recomendações do algoritmo.
 - **Quem segue** recebe um "alvo" e o `bridge.js` o persegue a cada segundo: abre a faixa do
-  host (recarregando a página), dá play/pause e corrige a posição se passar de 1,5 s de diferença.
+  host (recarregando a página, na mesma playlist ou mix), dá play/pause e corrige a posição se
+  passar de 1,5 s de diferença.
+- **Quem controla:** o host escolhe entre **Só o host** e **Todos**. No modo "Todos", qualquer
+  um troca, pausa ou pula, e os outros acompanham. Quem controla só é levado ao alvo quando ele
+  muda; depois disso o app não desfaz o que a pessoa faz no próprio player. Enquanto um app
+  ainda está chegando ao alvo (abrindo a faixa, buscando a posição), ele não envia nada, para
+  não puxar os outros de volta.
+- **Fila da sala:** qualquer um adiciona músicas colando o link no painel ou usando **Tocar a
+  seguir** / **Adicionar à fila** no menu do próprio YouTube Music. Quem adicionou, ou o host,
+  pode tirar da fila. No fim da faixa a fila tem prioridade; com ela vazia, vale o "a seguir"
+  do host.
+- **Fim da faixa:** os mixes do YouTube Music são gerados por janela, então cada um teria uma
+  próxima música diferente. Quem não é o host para 2 s antes do fim e espera a próxima da sala;
+  o fim é medido pelo relógio da sala, não pelo último estado informado pelo player.
 - **Relógio:** os clientes medem a diferença para o relógio do servidor (`Ping`/`Pong`,
   estilo NTP, guardando a amostra de menor ida e volta).
 - **Anúncios:** quem está vendo um anúncio espera ele acabar e depois pula para a posição certa.
@@ -165,7 +179,7 @@ cargo test --workspace
 1. ✅ **Player:** Tauri carregando o YouTube Music, login, bridge.js lendo e controlando o player
 2. 🟡 **Extras locais:** ✅ Discord Rich Presence · 🔜 teclas de mídia, bandeja
 3. ✅ **Servidor de salas:** criar e entrar em sala, host controla, sincroniza faixa/play/pause/seek, segue o algoritmo do host
-4. **Fila colaborativa** e modo "todos controlam"
+4. ✅ **Fila colaborativa** e modo "todos controlam": fila da sala com prioridade no fim da faixa, "Tocar a seguir" do YouTube Music vai para a fila, só o "a seguir" do host decide a próxima
 5. **Polimento:** chat, votação para pular, tratamento de anúncios e regiões, instalador
 
 ## 📄 Aviso

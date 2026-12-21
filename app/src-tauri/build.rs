@@ -8,6 +8,10 @@ fn main() {
         "room_join",
         "room_leave",
         "room_status",
+        "room_set_mode",
+        "room_enqueue",
+        "room_remove",
+        "room_play_next",
     ]);
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(manifest))
         .expect("falha ao preparar o build do Tauri");

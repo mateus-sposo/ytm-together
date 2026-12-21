@@ -1,15 +1,18 @@
 //! Regras das salas, sem rede: cada mensagem recebida vira uma lista de
 //! mensagens a entregar. Assim dá para testar tudo sem abrir sockets.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 use protocol::{
-    normalize_room_code, ClientMessage, Member, MemberId, Playback, ServerMessage, ServerMillis,
-    MAX_CHAT_CHARS, MAX_NAME_CHARS,
+    normalize_room_code, ClientMessage, ControlMode, Member, MemberId, Playback, QueueItem,
+    ServerMessage, ServerMillis, Track, MAX_CHAT_CHARS, MAX_NAME_CHARS, MAX_QUEUE,
 };
 
 pub const MAX_ROOMS: usize = 200;
 pub const MAX_MEMBERS: usize = 20;
+/// Perto do fim da faixa, uma troca de música vinda de um cliente é o
+/// "a seguir" automático do YouTube Music; com fila, a fila tem prioridade.
+const AUTOPLAY_WINDOW_MS: u64 = 3_000;
 
 /// Mensagens a entregar: (destinatário, mensagem).
 pub type Outbox = Vec<(MemberId, ServerMessage)>;
@@ -18,6 +21,9 @@ struct Room {
     members: Vec<Member>,
     host: MemberId,
     playback: Playback,
+    mode: ControlMode,
+    queue: VecDeque<QueueItem>,
+    next_item_id: u64,
 }
 
 impl Room {
@@ -31,12 +37,56 @@ impl Room {
             .collect()
     }
 
+    fn name_of(&self, id: MemberId) -> String {
+        self.members
+            .iter()
+            .find(|m| m.id == id)
+            .map(|m| m.name.clone())
+            .unwrap_or_default()
+    }
+
+    fn can_control(&self, id: MemberId) -> bool {
+        self.host == id || self.mode == ControlMode::Everyone
+    }
+
+    fn queue_list(&self) -> Vec<QueueItem> {
+        self.queue.iter().cloned().collect()
+    }
+
     fn broadcast(&self, out: &mut Outbox, except: Option<MemberId>, msg: &ServerMessage) {
         for m in &self.members {
             if Some(m.id) != except {
                 out.push((m.id, msg.clone()));
             }
         }
+    }
+
+    /// A faixa atual está tocando e chegou (ou quase chegou) ao fim.
+    fn track_ending(&self, now: ServerMillis, margin_ms: u64) -> bool {
+        match &self.playback.track {
+            Some(t) if self.playback.playing && t.duration_ms > 0 => {
+                self.playback.position_at(now) + margin_ms >= t.duration_ms
+            }
+            _ => false,
+        }
+    }
+
+    /// Toca a próxima da fila para todos (inclusive quem pediu).
+    fn advance(&mut self, now: ServerMillis, out: &mut Outbox) -> bool {
+        let Some(item) = self.queue.pop_front() else {
+            return false;
+        };
+        self.playback = Playback {
+            track: Some(item.track),
+            playing: true,
+            position_ms: 0,
+            at: now,
+        };
+        let playback = self.playback.clone();
+        self.broadcast(out, None, &ServerMessage::PlaybackChanged { playback, by: None });
+        let queue = self.queue_list();
+        self.broadcast(out, None, &ServerMessage::QueueChanged { queue });
+        true
     }
 }
 
@@ -90,6 +140,10 @@ impl Rooms {
                 playing,
                 position_ms,
             } => self.set_playback(from, track, playing, position_ms, now),
+            ClientMessage::SetMode { mode } => self.set_mode(from, mode),
+            ClientMessage::Enqueue { track, next } => self.enqueue(from, track, next),
+            ClientMessage::RemoveFromQueue { item_id } => self.remove_from_queue(from, item_id),
+            ClientMessage::PlayNext => self.play_next(from, now),
             ClientMessage::Chat { text } => self.chat(from, &text),
         }
     }
@@ -97,6 +151,22 @@ impl Rooms {
     /// O membro se desconectou.
     pub fn disconnect(&mut self, id: MemberId) -> Outbox {
         self.leave(id)
+    }
+
+    /// Chamado periodicamente: quando a faixa acaba e há fila, toca a próxima.
+    pub fn tick(&mut self, now: ServerMillis) -> Outbox {
+        let mut out = Vec::new();
+        for room in self.rooms.values_mut() {
+            if !room.queue.is_empty() && room.track_ending(now, 0) {
+                room.advance(now, &mut out);
+            }
+        }
+        out
+    }
+
+    fn room_of(&mut self, id: MemberId) -> Option<&mut Room> {
+        let code = self.member_room.get(&id)?;
+        self.rooms.get_mut(code)
     }
 
     fn create(
@@ -125,6 +195,9 @@ impl Rooms {
             }],
             host: from,
             playback: Playback::idle(now),
+            mode: ControlMode::default(),
+            queue: VecDeque::new(),
+            next_item_id: 1,
         };
         out.push((
             from,
@@ -133,6 +206,8 @@ impl Rooms {
                 you: from,
                 members: room.member_list(),
                 playback: room.playback.clone(),
+                mode: room.mode,
+                queue: Vec::new(),
             },
         ));
         self.rooms.insert(code.clone(), room);
@@ -180,6 +255,8 @@ impl Rooms {
                 you: from,
                 members,
                 playback: room.playback.clone(),
+                mode: room.mode,
+                queue: room.queue_list(),
             },
         ));
         self.member_room.insert(from, code);
@@ -212,15 +289,15 @@ impl Rooms {
     fn set_playback(
         &mut self,
         from: MemberId,
-        track: Option<protocol::Track>,
+        track: Option<Track>,
         playing: bool,
         position_ms: u64,
         now: ServerMillis,
     ) -> Outbox {
-        let Some(room) = self.member_room.get(&from).and_then(|c| self.rooms.get_mut(c)) else {
+        let Some(room) = self.room_of(from) else {
             return error(from, "você não está em uma sala");
         };
-        if room.host != from {
+        if !room.can_control(from) {
             return error(from, "só o host controla a música");
         }
         if let Some(t) = &track {
@@ -228,33 +305,111 @@ impl Rooms {
                 return error(from, e);
             }
         }
+        let mut out = Vec::new();
+        let new_track = track.as_ref().map(|t| &t.video_id)
+            != room.playback.track.as_ref().map(|t| &t.video_id);
+        if new_track && !room.queue.is_empty() && room.track_ending(now, AUTOPLAY_WINDOW_MS) {
+            // A faixa acabou e o YouTube Music do cliente já pulou para a
+            // recomendação dele: com fila, quem manda é a fila.
+            room.advance(now, &mut out);
+            return out;
+        }
         room.playback = Playback {
             track,
             playing,
             position_ms,
             at: now,
         };
-        let mut out = Vec::new();
         let msg = ServerMessage::PlaybackChanged {
             playback: room.playback.clone(),
+            by: Some(from),
         };
         room.broadcast(&mut out, Some(from), &msg);
         out
     }
 
-    fn chat(&mut self, from: MemberId, text: &str) -> Outbox {
-        let Some(room) = self.member_room.get(&from).and_then(|c| self.rooms.get(c)) else {
+    fn set_mode(&mut self, from: MemberId, mode: ControlMode) -> Outbox {
+        let Some(room) = self.room_of(from) else {
             return error(from, "você não está em uma sala");
         };
+        if room.host != from {
+            return error(from, "só o host muda quem controla");
+        }
+        room.mode = mode;
+        let mut out = Vec::new();
+        room.broadcast(&mut out, None, &ServerMessage::ModeChanged { mode });
+        out
+    }
+
+    fn enqueue(&mut self, from: MemberId, track: Track, next: bool) -> Outbox {
+        let Some(room) = self.room_of(from) else {
+            return error(from, "você não está em uma sala");
+        };
+        if let Err(e) = track.validate() {
+            return error(from, e);
+        }
+        if room.queue.len() >= MAX_QUEUE {
+            return error(from, format!("a fila está cheia ({MAX_QUEUE} músicas)"));
+        }
+        let id = room.next_item_id;
+        room.next_item_id += 1;
+        let added_by_name = room.name_of(from);
+        let item = QueueItem {
+            id,
+            track,
+            added_by: from,
+            added_by_name,
+        };
+        if next {
+            room.queue.push_front(item);
+        } else {
+            room.queue.push_back(item);
+        }
+        let mut out = Vec::new();
+        let queue = room.queue_list();
+        room.broadcast(&mut out, None, &ServerMessage::QueueChanged { queue });
+        out
+    }
+
+    fn remove_from_queue(&mut self, from: MemberId, item_id: u64) -> Outbox {
+        let Some(room) = self.room_of(from) else {
+            return error(from, "você não está em uma sala");
+        };
+        let Some(pos) = room.queue.iter().position(|i| i.id == item_id) else {
+            return error(from, "essa música não está mais na fila");
+        };
+        if room.queue[pos].added_by != from && room.host != from {
+            return error(from, "só quem adicionou ou o host pode tirar da fila");
+        }
+        room.queue.remove(pos);
+        let mut out = Vec::new();
+        let queue = room.queue_list();
+        room.broadcast(&mut out, None, &ServerMessage::QueueChanged { queue });
+        out
+    }
+
+    fn play_next(&mut self, from: MemberId, now: ServerMillis) -> Outbox {
+        let Some(room) = self.room_of(from) else {
+            return error(from, "você não está em uma sala");
+        };
+        if !room.can_control(from) {
+            return error(from, "só o host controla a música");
+        }
+        let mut out = Vec::new();
+        if !room.advance(now, &mut out) {
+            return error(from, "a fila está vazia");
+        }
+        out
+    }
+
+    fn chat(&mut self, from: MemberId, text: &str) -> Outbox {
         let Some(text) = clean_text(text, MAX_CHAT_CHARS) else {
             return error(from, format!("mensagem vazia ou com mais de {MAX_CHAT_CHARS} caracteres"));
         };
-        let name = room
-            .members
-            .iter()
-            .find(|m| m.id == from)
-            .map(|m| m.name.clone())
-            .unwrap_or_default();
+        let Some(room) = self.room_of(from) else {
+            return error(from, "você não está em uma sala");
+        };
+        let name = room.name_of(from);
         let mut out = Vec::new();
         room.broadcast(&mut out, None, &ServerMessage::Chat { from, name, text });
         out
@@ -264,7 +419,6 @@ impl Rooms {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use protocol::Track;
 
     fn codes() -> impl FnMut() -> String {
         let mut n: u8 = 0;
@@ -283,15 +437,17 @@ mod tests {
             .expect("RoomJoined")
     }
 
-    fn track() -> Track {
+    fn track(id: &str, duration_ms: u64) -> Track {
         Track {
-            video_id: "dQw4w9WgXcQ".into(),
-            title: "Never Gonna Give You Up".into(),
-            artist: "Rick Astley".into(),
-            duration_ms: 213_000,
+            video_id: id.into(),
+            title: format!("Faixa {id}"),
+            artist: "Artista".into(),
+            duration_ms,
+            list_id: None,
         }
     }
 
+    /// Sala com o host 1 e a membro 2 ("Ana").
     fn setup() -> (Rooms, String) {
         let mut rooms = Rooms::default();
         let mut gen = codes();
@@ -311,55 +467,154 @@ mod tests {
         (rooms, code)
     }
 
+    fn play(rooms: &mut Rooms, from: MemberId, t: Option<Track>, position_ms: u64, now: i64) -> Outbox {
+        rooms.handle(
+            from,
+            ClientMessage::SetPlayback {
+                track: t,
+                playing: true,
+                position_ms,
+            },
+            now,
+            &mut codes(),
+        )
+    }
+
+    fn is_error(out: &Outbox, to: MemberId) -> bool {
+        matches!(&out[..], [(id, ServerMessage::Error { .. })] if *id == to)
+    }
+
+    fn queue_ids(out: &Outbox, to: MemberId) -> Option<Vec<String>> {
+        out.iter().rev().find_map(|(id, m)| match m {
+            ServerMessage::QueueChanged { queue } if *id == to => {
+                Some(queue.iter().map(|i| i.track.video_id.clone()).collect())
+            }
+            _ => None,
+        })
+    }
+
+    fn now_playing(out: &Outbox, to: MemberId) -> Option<(String, Option<MemberId>)> {
+        out.iter().find_map(|(id, m)| match m {
+            ServerMessage::PlaybackChanged { playback, by } if *id == to => {
+                Some((playback.track.as_ref()?.video_id.clone(), *by))
+            }
+            _ => None,
+        })
+    }
+
     #[test]
     fn host_playback_reaches_members_only() {
         let (mut rooms, _) = setup();
-        let out = rooms.handle(
-            1,
-            ClientMessage::SetPlayback {
-                track: Some(track()),
-                playing: true,
-                position_ms: 5_000,
-            },
-            1_000,
-            &mut codes(),
-        );
+        let out = play(&mut rooms, 1, Some(track("aaa", 0)), 5_000, 1_000);
         assert_eq!(out.len(), 1);
-        assert!(matches!(&out[0], (2, ServerMessage::PlaybackChanged { playback }) if playback.at == 1_000 && playback.position_ms == 5_000));
+        assert!(matches!(&out[0], (2, ServerMessage::PlaybackChanged { playback, by: Some(1) }) if playback.at == 1_000 && playback.position_ms == 5_000));
     }
 
     #[test]
-    fn non_host_cannot_control() {
+    fn host_mode_blocks_members_everyone_mode_allows() {
         let (mut rooms, _) = setup();
-        let out = rooms.handle(
-            2,
-            ClientMessage::SetPlayback {
-                track: None,
-                playing: false,
-                position_ms: 0,
-            },
-            0,
-            &mut codes(),
-        );
-        assert!(matches!(&out[..], [(2, ServerMessage::Error { .. })]));
+        assert!(is_error(&play(&mut rooms, 2, None, 0, 0), 2));
+
+        // Só o host muda o modo.
+        let out = rooms.handle(2, ClientMessage::SetMode { mode: ControlMode::Everyone }, 0, &mut codes());
+        assert!(is_error(&out, 2));
+        let out = rooms.handle(1, ClientMessage::SetMode { mode: ControlMode::Everyone }, 0, &mut codes());
+        assert_eq!(out.len(), 2);
+
+        let out = play(&mut rooms, 2, Some(track("bbb", 0)), 0, 0);
+        assert_eq!(now_playing(&out, 1), Some(("bbb".into(), Some(2))));
     }
 
     #[test]
-    fn late_joiner_gets_current_playback() {
+    fn late_joiner_gets_current_playback_mode_and_queue() {
         let (mut rooms, code) = setup();
-        rooms.handle(
-            1,
-            ClientMessage::SetPlayback {
-                track: Some(track()),
-                playing: true,
-                position_ms: 0,
-            },
-            500,
-            &mut codes(),
-        );
+        play(&mut rooms, 1, Some(track("aaa", 0)), 0, 500);
+        rooms.handle(2, ClientMessage::Enqueue { track: track("qqq", 0), next: false }, 600, &mut codes());
         let out = rooms.handle(3, ClientMessage::JoinRoom { code, name: "Bia".into() }, 900, &mut codes());
         assert!(out.iter().any(|(to, m)| *to == 3
-            && matches!(m, ServerMessage::RoomJoined { playback, .. } if playback.track.is_some() && playback.at == 500)));
+            && matches!(m, ServerMessage::RoomJoined { playback, mode: ControlMode::Host, queue, .. }
+                if playback.track.is_some() && playback.at == 500 && queue.len() == 1)));
+    }
+
+    #[test]
+    fn anyone_enqueues_only_adder_or_host_removes() {
+        let (mut rooms, code) = setup();
+        rooms.handle(3, ClientMessage::JoinRoom { code, name: "Bia".into() }, 0, &mut codes());
+        let out = rooms.handle(2, ClientMessage::Enqueue { track: track("aaa", 0), next: false }, 0, &mut codes());
+        assert_eq!(queue_ids(&out, 3), Some(vec!["aaa".into()]));
+        let item_id = match &out[0].1 {
+            ServerMessage::QueueChanged { queue } => {
+                assert_eq!(queue[0].added_by_name, "Ana");
+                queue[0].id
+            }
+            other => panic!("{other:?}"),
+        };
+
+        // Bia não adicionou e não é host.
+        assert!(is_error(&rooms.handle(3, ClientMessage::RemoveFromQueue { item_id }, 0, &mut codes()), 3));
+        // O host pode.
+        let out = rooms.handle(1, ClientMessage::RemoveFromQueue { item_id }, 0, &mut codes());
+        assert_eq!(queue_ids(&out, 2), Some(vec![]));
+    }
+
+    #[test]
+    fn play_next_goes_to_front_of_queue() {
+        let (mut rooms, _) = setup();
+        rooms.handle(2, ClientMessage::Enqueue { track: track("aaa", 0), next: false }, 0, &mut codes());
+        rooms.handle(2, ClientMessage::Enqueue { track: track("bbb", 0), next: false }, 0, &mut codes());
+        let out = rooms.handle(2, ClientMessage::Enqueue { track: track("ccc", 0), next: true }, 0, &mut codes());
+        assert_eq!(queue_ids(&out, 1), Some(vec!["ccc".into(), "aaa".into(), "bbb".into()]));
+    }
+
+    #[test]
+    fn rejects_invalid_track_and_full_queue() {
+        let (mut rooms, _) = setup();
+        let mut bad = track("aaa", 0);
+        bad.video_id = "<script>".into();
+        assert!(is_error(&rooms.handle(2, ClientMessage::Enqueue { track: bad, next: false }, 0, &mut codes()), 2));
+        for _ in 0..MAX_QUEUE {
+            rooms.handle(2, ClientMessage::Enqueue { track: track("aaa", 0), next: false }, 0, &mut codes());
+        }
+        assert!(is_error(&rooms.handle(2, ClientMessage::Enqueue { track: track("aaa", 0), next: false }, 0, &mut codes()), 2));
+    }
+
+    #[test]
+    fn play_next_goes_to_everyone_including_requester() {
+        let (mut rooms, _) = setup();
+        assert!(is_error(&rooms.handle(1, ClientMessage::PlayNext, 0, &mut codes()), 1));
+        rooms.handle(2, ClientMessage::Enqueue { track: track("qqq", 0), next: false }, 0, &mut codes());
+        // Ana não controla no modo host.
+        assert!(is_error(&rooms.handle(2, ClientMessage::PlayNext, 0, &mut codes()), 2));
+
+        let out = rooms.handle(1, ClientMessage::PlayNext, 1_000, &mut codes());
+        assert_eq!(now_playing(&out, 1), Some(("qqq".into(), None)));
+        assert_eq!(now_playing(&out, 2), Some(("qqq".into(), None)));
+        assert_eq!(queue_ids(&out, 2), Some(vec![]));
+    }
+
+    #[test]
+    fn queue_advances_when_track_ends() {
+        let (mut rooms, _) = setup();
+        play(&mut rooms, 1, Some(track("aaa", 10_000)), 0, 0);
+        rooms.handle(2, ClientMessage::Enqueue { track: track("qqq", 0), next: false }, 0, &mut codes());
+        assert!(rooms.tick(9_000).is_empty());
+        let out = rooms.tick(10_000);
+        assert_eq!(now_playing(&out, 1), Some(("qqq".into(), None)));
+        // A faixa da fila ainda não tem duração: não avança de novo.
+        assert!(rooms.tick(100_000).is_empty());
+    }
+
+    #[test]
+    fn autoplay_at_track_end_yields_to_queue() {
+        let (mut rooms, _) = setup();
+        play(&mut rooms, 1, Some(track("aaa", 10_000)), 0, 0);
+        rooms.handle(2, ClientMessage::Enqueue { track: track("qqq", 0), next: false }, 0, &mut codes());
+        // O YouTube Music do host pulou sozinho para "zzz" no fim da faixa.
+        let out = play(&mut rooms, 1, Some(track("zzz", 0)), 0, 9_500);
+        assert_eq!(now_playing(&out, 1), Some(("qqq".into(), None)));
+        // No meio da faixa, trocar de música é uma escolha e vale.
+        let out = play(&mut rooms, 1, Some(track("yyy", 0)), 0, 9_600);
+        assert_eq!(now_playing(&out, 2), Some(("yyy".into(), Some(1))));
     }
 
     #[test]
@@ -367,18 +622,7 @@ mod tests {
         let (mut rooms, _) = setup();
         let out = rooms.disconnect(1);
         assert!(matches!(&out[..], [(2, ServerMessage::MembersChanged { members })] if members[0].id == 2 && members[0].is_host));
-        // O novo host agora controla.
-        let out = rooms.handle(
-            2,
-            ClientMessage::SetPlayback {
-                track: None,
-                playing: false,
-                position_ms: 0,
-            },
-            0,
-            &mut codes(),
-        );
-        assert!(out.is_empty());
+        assert!(play(&mut rooms, 2, None, 0, 0).is_empty());
     }
 
     #[test]
@@ -388,18 +632,21 @@ mod tests {
         rooms.disconnect(1);
         assert_eq!(rooms.room_count(), 0);
         let out = rooms.handle(3, ClientMessage::JoinRoom { code, name: "Bia".into() }, 0, &mut codes());
-        assert!(matches!(&out[..], [(3, ServerMessage::Error { .. })]));
+        assert!(is_error(&out, 3));
     }
 
     #[test]
     fn rejects_bad_names_and_codes() {
         let mut rooms = Rooms::default();
-        let out = rooms.handle(1, ClientMessage::CreateRoom { name: "  \n ".into() }, 0, &mut codes());
-        assert!(matches!(&out[..], [(1, ServerMessage::Error { .. })]));
-        let out = rooms.handle(1, ClientMessage::CreateRoom { name: "x".repeat(MAX_NAME_CHARS + 1) }, 0, &mut codes());
-        assert!(matches!(&out[..], [(1, ServerMessage::Error { .. })]));
-        let out = rooms.handle(1, ClientMessage::JoinRoom { code: "nope".into(), name: "A".into() }, 0, &mut codes());
-        assert!(matches!(&out[..], [(1, ServerMessage::Error { .. })]));
+        assert!(is_error(&rooms.handle(1, ClientMessage::CreateRoom { name: "  \n ".into() }, 0, &mut codes()), 1));
+        assert!(is_error(
+            &rooms.handle(1, ClientMessage::CreateRoom { name: "x".repeat(MAX_NAME_CHARS + 1) }, 0, &mut codes()),
+            1
+        ));
+        assert!(is_error(
+            &rooms.handle(1, ClientMessage::JoinRoom { code: "nope".into(), name: "A".into() }, 0, &mut codes()),
+            1
+        ));
     }
 
     #[test]
@@ -409,7 +656,7 @@ mod tests {
             rooms.handle(id, ClientMessage::JoinRoom { code: code.clone(), name: "M".into() }, 0, &mut codes());
         }
         let out = rooms.handle(999, ClientMessage::JoinRoom { code, name: "Extra".into() }, 0, &mut codes());
-        assert!(matches!(&out[..], [(999, ServerMessage::Error { .. })]));
+        assert!(is_error(&out, 999));
     }
 
     #[test]
@@ -425,7 +672,6 @@ mod tests {
         let (mut rooms, _) = setup();
         let mut gen = || "NEWRMA".to_string();
         let out = rooms.handle(2, ClientMessage::CreateRoom { name: "Ana".into() }, 0, &mut gen);
-        // O host da sala antiga é avisado de que Ana saiu.
         assert!(out.iter().any(|(to, m)| *to == 1 && matches!(m, ServerMessage::MembersChanged { members } if members.len() == 1)));
         assert_eq!(rooms.room_count(), 2);
     }

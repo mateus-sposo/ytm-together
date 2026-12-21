@@ -9,7 +9,7 @@ use std::sync::Mutex;
 
 use discord::Discord;
 use player::NowPlaying;
-use protocol::ClientMessage;
+use protocol::{ClientMessage, ControlMode, Track};
 use room::{RoomState, RoomView, Target};
 use tauri::{
     AppHandle, Manager, RunEvent, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
@@ -31,19 +31,46 @@ struct AppState {
     room: Mutex<RoomState>,
 }
 
-/// Se você é o host de uma sala, envia o estado do seu player aos amigos.
-fn share_with_room(app: &AppState, np: &NowPlaying) {
-    let Ok(mut room) = app.room.lock() else { return };
-    if !room.view.is_host {
-        return;
-    }
-    let Some(sent) = room::host_should_send(room.last_sent.as_ref(), np, room::unix_ms()) else {
-        return;
+/// Se você pode controlar a sala, envia o estado do seu player aos amigos.
+fn share_with_room(handle: &AppHandle, app: &AppState, previous: Option<&NowPlaying>, np: &NowPlaying) {
+    let target = {
+        let Ok(mut room) = app.room.lock() else { return };
+        room.share(previous, np)
     };
-    match room.send(room::set_playback_message(np)) {
-        Ok(()) => room.last_sent = Some(sent),
-        Err(e) => eprintln!("[sala] não consegui enviar o player: {e}"),
+    if let Some(t) = target {
+        room::push_target(handle, Some(&t));
     }
+}
+
+/// Envia uma mensagem à sala e devolve o erro para o painel, se houver.
+fn send_to_room(state: &AppState, msg: ClientMessage) -> Result<(), String> {
+    let room = state.room.lock().map_err(|_| "estado corrompido")?;
+    if room.view.code.is_none() {
+        return Err("você não está em uma sala".into());
+    }
+    room.send(msg)
+}
+
+#[tauri::command]
+fn room_set_mode(state: State<'_, AppState>, mode: ControlMode) -> Result<(), String> {
+    send_to_room(&state, ClientMessage::SetMode { mode })
+}
+
+#[tauri::command]
+fn room_enqueue(state: State<'_, AppState>, track: Track, next: Option<bool>) -> Result<(), String> {
+    track.validate()?;
+    let next = next.unwrap_or(false);
+    send_to_room(&state, ClientMessage::Enqueue { track, next })
+}
+
+#[tauri::command]
+fn room_remove(state: State<'_, AppState>, item_id: u64) -> Result<(), String> {
+    send_to_room(&state, ClientMessage::RemoveFromQueue { item_id })
+}
+
+#[tauri::command]
+fn room_play_next(state: State<'_, AppState>) -> Result<(), String> {
+    send_to_room(&state, ClientMessage::PlayNext)
 }
 
 #[tauri::command]
@@ -87,6 +114,7 @@ fn room_status(state: State<'_, AppState>) -> Result<(RoomView, Option<Target>),
 fn player_update(
     state: NowPlaying,
     window: WebviewWindow,
+    handle: AppHandle,
     app: State<'_, AppState>,
 ) -> Result<(), String> {
     state.validate()?;
@@ -96,9 +124,9 @@ fn player_update(
             d.update(Some(state.clone()));
         }
     }
-    share_with_room(&app, &state);
 
     let mut current = app.now_playing.lock().map_err(|_| "estado corrompido")?;
+    share_with_room(&handle, &app, current.as_ref(), &state);
     let track_changed = current.as_ref().map_or(true, |c| {
         c.video_id != state.video_id || c.title != state.title || c.is_ad != state.is_ad
     });
@@ -162,7 +190,11 @@ fn main() {
             room_create,
             room_join,
             room_leave,
-            room_status
+            room_status,
+            room_set_mode,
+            room_enqueue,
+            room_remove,
+            room_play_next
         ])
         .setup(|app| {
             let url = YTM_URL.parse().expect("URL fixa válida");

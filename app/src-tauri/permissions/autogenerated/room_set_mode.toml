@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-room-set-mode"
+description = "Enables the room_set_mode command without any pre-configured scope."
+commands.allow = ["room_set_mode"]
+
+[[permission]]
+identifier = "deny-room-set-mode"
+description = "Denies the room_set_mode command without any pre-configured scope."
+commands.deny = ["room_set_mode"]
