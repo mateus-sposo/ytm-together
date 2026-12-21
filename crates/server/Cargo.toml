@@ -5,6 +5,9 @@ edition.workspace = true
 version.workspace = true
 publish.workspace = true
 
+[lib]
+path = "src/lib.rs"
+
 [[bin]]
 name = "ytm-together-server"
 path = "src/main.rs"

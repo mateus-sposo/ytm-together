@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-room-chat"
+description = "Enables the room_chat command without any pre-configured scope."
+commands.allow = ["room_chat"]
+
+[[permission]]
+identifier = "deny-room-chat"
+description = "Denies the room_chat command without any pre-configured scope."
+commands.deny = ["room_chat"]

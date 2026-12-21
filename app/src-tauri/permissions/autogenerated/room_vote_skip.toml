@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-room-vote-skip"
+description = "Enables the room_vote_skip command without any pre-configured scope."
+commands.allow = ["room_vote_skip"]
+
+[[permission]]
+identifier = "deny-room-vote-skip"
+description = "Denies the room_vote_skip command without any pre-configured scope."
+commands.deny = ["room_vote_skip"]

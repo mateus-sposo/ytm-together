@@ -13,7 +13,9 @@ tauri = { version = "2", features = [] }
 serde.workspace = true
 serde_json.workspace = true
 discord-rich-presence = "1.2.0"
-tokio = { version = "1.55.0", features = ["sync", "time", "macros"] }
+tokio = { version = "1.55.0", features = ["sync", "time", "macros", "net"] }
 tokio-tungstenite = "0.30.0"
 futures-util = "0.3.34"
 protocol = { version = "0.1.0", path = "../../crates/protocol" }
+server = { path = "../../crates/server" }
+if-addrs = "0.16.0"

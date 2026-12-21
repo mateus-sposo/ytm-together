@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod discord;
+mod host;
 mod player;
 mod room;
 
@@ -29,6 +30,8 @@ struct AppState {
     /// `Option` para poder ser retirado e encerrado na saída do app.
     discord: Mutex<Option<Discord>>,
     room: Mutex<RoomState>,
+    /// Servidor de salas embutido (sobe quando você cria uma sala).
+    host: Mutex<host::Host>,
 }
 
 /// Se você pode controlar a sala, envia o estado do seu player aos amigos.
@@ -69,18 +72,45 @@ fn room_remove(state: State<'_, AppState>, item_id: u64) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn room_vote_skip(state: State<'_, AppState>) -> Result<(), String> {
+    send_to_room(&state, ClientMessage::VoteSkip)
+}
+
+#[tauri::command]
+fn room_chat(state: State<'_, AppState>, text: String) -> Result<(), String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(());
+    }
+    if text.chars().count() > protocol::MAX_CHAT_CHARS {
+        return Err(format!("mensagem com mais de {} caracteres", protocol::MAX_CHAT_CHARS));
+    }
+    send_to_room(&state, ClientMessage::Chat { text: text.to_owned() })
+}
+
+#[tauri::command]
 fn room_play_next(state: State<'_, AppState>) -> Result<(), String> {
     send_to_room(&state, ClientMessage::PlayNext)
 }
 
 #[tauri::command]
-async fn room_create(app: AppHandle, server: String, name: String) -> Result<(), String> {
-    room::connect(app, server, ClientMessage::CreateRoom { name }).await
+async fn room_create(app: AppHandle, name: String) -> Result<(), String> {
+    // Quem cria a sala hospeda: o servidor roda dentro deste app.
+    host::ensure_running(&app).await?;
+    room::connect(app.clone(), host::local_url(), ClientMessage::CreateRoom { name }).await?;
+    {
+        let state = app.state::<AppState>();
+        let mut room = state.room.lock().map_err(|_| "estado corrompido")?;
+        room.view.host_addresses = host::addresses();
+    }
+    room::push_view(&app);
+    Ok(())
 }
 
 #[tauri::command]
 async fn room_join(app: AppHandle, server: String, code: String, name: String) -> Result<(), String> {
-    room::connect(app, server, ClientMessage::JoinRoom { code, name }).await
+    let url = host::server_url(&server)?;
+    room::connect(app, url, ClientMessage::JoinRoom { code, name }).await
 }
 
 #[tauri::command]
@@ -194,7 +224,9 @@ fn main() {
             room_set_mode,
             room_enqueue,
             room_remove,
-            room_play_next
+            room_play_next,
+            room_vote_skip,
+            room_chat
         ])
         .setup(|app| {
             let url = YTM_URL.parse().expect("URL fixa válida");
@@ -223,6 +255,9 @@ fn main() {
             drop(discord);
             if let Ok(mut room) = state.room.lock() {
                 room.disconnect();
+            }
+            if let Ok(mut host) = state.host.lock() {
+                host.stop();
             };
         }
     });

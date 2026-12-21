@@ -12,6 +12,17 @@
     }
   },
   "bundle": {
-    "active": false
+    "active": true,
+    "targets": ["nsis"],
+    "icon": ["icons/icon.png", "icons/icon.ico"],
+    "shortDescription": "YouTube Music com salas para ouvir com amigos",
+    "longDescription": "Cliente desktop do YouTube Music com salas \"Ouvir Juntos\", fila colaborativa e Discord Rich Presence.",
+    "category": "Music",
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser",
+        "languages": ["PortugueseBR"]
+      }
+    }
   }
 }

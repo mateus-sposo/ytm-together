@@ -169,6 +169,8 @@ pub enum ClientMessage {
     RemoveFromQueue { item_id: u64 },
     /// Quem pode controlar: toca agora a próxima música da fila.
     PlayNext,
+    /// Qualquer membro vota para pular a música atual. Com a maioria, pula.
+    VoteSkip,
     Chat { text: String },
     /// Sincronização de relógio estilo NTP.
     Ping { client_sent: i64 },
@@ -195,6 +197,11 @@ pub enum ServerMessage {
     },
     ModeChanged { mode: ControlMode },
     QueueChanged { queue: Vec<QueueItem> },
+    /// Votos para pular a música atual (zera quando a música muda).
+    SkipVotes { votes: Vec<MemberId>, needed: usize },
+    /// Só para o host: a maioria votou e a fila está vazia, então o player
+    /// dele pula para a próxima do "a seguir".
+    SkipRequested,
     Chat { from: MemberId, name: String, text: String },
     Pong { client_sent: i64, server_time: ServerMillis },
     Error { message: String },

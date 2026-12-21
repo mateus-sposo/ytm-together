@@ -12,6 +12,8 @@ fn main() {
         "room_enqueue",
         "room_remove",
         "room_play_next",
+        "room_vote_skip",
+        "room_chat",
     ]);
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(manifest))
         .expect("falha ao preparar o build do Tauri");

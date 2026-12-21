@@ -18,7 +18,10 @@ Cliente desktop para o **YouTube Music**, feito em **Rust** com **Tauri 2**, com
 | Sala seguindo o algoritmo do YouTube Music do host | ✅ Fase 3 |
 | Fila colaborativa (link ou "Tocar a seguir" do YouTube Music) | ✅ Fase 4 |
 | Modo "todos controlam" (qualquer um troca, pausa e pula) | ✅ Fase 4 |
-| Chat e reações na sala | 🔜 Planejado |
+| Chat na sala, com som de notificação | ✅ Fase 5 |
+| Votação para pular a música (maioria da sala) | ✅ Fase 5 |
+| Servidor de salas embutido no app (quem cria a sala hospeda) | ✅ Fase 5 |
+| Instalador para Windows | ✅ Fase 5 |
 | **Discord Rich Presence** ("Ouvindo *X*") | ✅ Fase 2 |
 | Discord Rich Presence nas salas ("Ouvindo *X* com 3 amigos") | ✅ Fase 3 |
 | Teclas de mídia, atalhos globais e ícone na bandeja | 🔜 Planejado |
@@ -36,12 +39,14 @@ Assim, tudo o que o site oferece funciona sem depender de APIs não oficiais.
 │  Backend Rust ◄────────────────────────┘                             │
 │   ├─ player: estado da faixa atual                                   │
 │   ├─ room:   cliente WebSocket da sala  ───────────────┐             │
+│   ├─ host:   servidor de salas embutido (quem cria)    │             │
 │   └─ discord: Rich Presence (IPC local do Discord)     │             │
 └────────────────────────────────────────────────────────┼─────────────┘
                                                          ▼
                                      ┌───────── Servidor de salas ─────────┐
                                      │  Rust: axum + tokio + WebSocket     │
                                      │  salas, membros, estado, relógio    │
+                                     │  (no app de quem criou a sala)      │
                                      └─────────────────────────────────────┘
 ```
 
@@ -67,6 +72,15 @@ Assim, tudo o que o site oferece funciona sem depender de APIs não oficiais.
 - **Fim da faixa:** os mixes do YouTube Music são gerados por janela, então cada um teria uma
   próxima música diferente. Quem não é o host para 2 s antes do fim e espera a próxima da sala;
   o fim é medido pelo relógio da sala, não pelo último estado informado pelo player.
+- **Votação para pular:** qualquer um vota, mesmo no modo "Só o host". Com a maioria (2 de 2,
+  2 de 3, 3 de 4...), a sala pula: para a próxima da fila, ou, sem fila, o player do host pula
+  para a próxima do "a seguir". Os votos zeram quando a música muda.
+- **Chat:** as últimas 50 mensagens ficam guardadas no app, então continuam lá quando a página
+  recarrega numa troca de faixa. Mensagens dos outros tocam um "plim" (🔔/🔕 no painel) e, com
+  o painel fechado, aparecem no botão da sala (`👥 Sala · 2 · 💬 1`).
+- **Servidor embutido:** quem cria a sala sobe o servidor dentro do próprio app, na porta 7878;
+  ele fecha junto com o app. Se a porta já estiver em uso por outro servidor do YTM Together,
+  o app usa esse.
 - **Relógio:** os clientes medem a diferença para o relógio do servidor (`Ping`/`Pong`,
   estilo NTP, guardando a amostra de menor ida e volta).
 - **Anúncios:** quem está vendo um anúncio espera ele acabar e depois pula para a posição certa.
@@ -101,13 +115,14 @@ ytm-together/
 ├─ Cargo.toml            # workspace
 ├─ crates/
 │  ├─ protocol/          # mensagens app ⇄ servidor (compartilhadas)  ✅
-│  └─ server/            # servidor de salas (axum + WebSocket)       ✅
+│  └─ server/            # servidor de salas (biblioteca + executável) ✅
 └─ app/
    ├─ src-tauri/         # app Tauri 2                                ✅
    │  ├─ src/main.rs     # janela com music.youtube.com + comandos
    │  ├─ src/player.rs   # estado do player e validação dos dados
    │  ├─ src/discord.rs  # Discord Rich Presence (thread própria)
    │  ├─ src/room.rs     # cliente da sala (WebSocket) e relógio
+   │  ├─ src/host.rs     # servidor de salas embutido e IPs do PC
    │  ├─ src/bridge.js   # lê/controla o player e mostra o painel da sala
    │  └─ capabilities/   # permite que music.youtube.com chame o app
    └─ ui/                # página local vazia (exigida pelo Tauri)
@@ -149,24 +164,32 @@ O terminal mostra o que o app lê do player, por exemplo:
 [player] ▶ Sunflower — Post Malone e Swae Lee (0s / 161s) id=ApXoWvfEYVU
 ```
 
+Gerar o instalador (`target/release/bundle/nsis/YTM Together_<versão>_x64-setup.exe`):
+
+```powershell
+cargo install tauri-cli --version "^2" --locked   # só na primeira vez
+cd app/src-tauri
+cargo tauri build
+```
+
+O instalador instala só para o usuário atual (sem pedir administrador) e baixa o WebView2 se o
+PC não tiver. A versão instalada não abre terminal, então os logs só aparecem no `cargo run`.
+
 ### Ouvir com amigos
 
-1. **Quem vai hospedar** roda o servidor de salas (deixe o terminal aberto):
+1. Todos precisam estar na mesma rede. O jeito mais fácil é uma VPN de jogos, como o
+   **Radmin VPN**. Outra opção é liberar a porta **7878** no roteador de quem cria a sala.
+2. **Quem cria a sala** clica em **👥 Sala** (canto inferior esquerdo), coloca o nome e clica em
+   **Criar sala**. O servidor sobe dentro do app, e o painel mostra o código e o IP do PC
+   (o do Radmin VPN aparece primeiro, `26.x.x.x`).
+   - Na primeira vez, o Firewall do Windows pede permissão: marque redes **privadas e públicas**
+     (o Windows às vezes trata a rede do Radmin como pública).
+3. **Os amigos** colocam o IP de quem criou a sala (ex.: `26.12.34.56`), o código de 6 letras e
+   o nome, e clicam em **Entrar na sala**.
 
-   ```powershell
-   cargo run -p server
-   ```
-
-   Ele escuta na porta **7878**. Para trocar, use a variável `YTM_SERVER_ADDR` (ex.: `0.0.0.0:9000`).
-2. Os amigos precisam alcançar o PC do host. O jeito mais fácil é uma VPN de jogos, como o
-   **Radmin VPN**: todos entram na mesma rede e usam o IP do host que aparece nela. Outra opção é
-   liberar a porta 7878 no roteador. O Firewall do Windows pode pedir permissão na primeira vez.
-3. No app, clique em **👥 Sala** (canto inferior direito), coloque o servidor
-   `ws://IP-DO-HOST:7878/ws` e seu nome:
-   - o host clica em **Criar sala** e passa o código de 6 letras;
-   - os amigos colocam o código e clicam em **Entrar na sala**.
-
-No próprio PC do host, o servidor é `ws://127.0.0.1:7878/ws`.
+A sala fica no PC de quem a criou: se esse app fechar, os amigos são desconectados.
+Também dá para rodar o servidor separado (`cargo run -p server`, porta trocada com
+`YTM_SERVER_ADDR`); com ele aberto, o app usa esse em vez de subir outro.
 
 Rodar os testes:
 
@@ -180,7 +203,8 @@ cargo test --workspace
 2. 🟡 **Extras locais:** ✅ Discord Rich Presence · 🔜 teclas de mídia, bandeja
 3. ✅ **Servidor de salas:** criar e entrar em sala, host controla, sincroniza faixa/play/pause/seek, segue o algoritmo do host
 4. ✅ **Fila colaborativa** e modo "todos controlam": fila da sala com prioridade no fim da faixa, "Tocar a seguir" do YouTube Music vai para a fila, só o "a seguir" do host decide a próxima
-5. **Polimento:** chat, votação para pular, tratamento de anúncios e regiões, instalador
+5. ✅ **Polimento:** chat com som de notificação, votação para pular, servidor embutido no app, instalador para Windows, botão de voltar na tela de login do Google
+6. **Próximos:** teclas de mídia e ícone na bandeja; salas pela internet sem VPN
 
 ## 📄 Aviso
 

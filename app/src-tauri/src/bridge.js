@@ -5,6 +5,38 @@
 (() => {
   if (window.top !== window.self || window.__ytmTogether) return;
 
+  // Fora do YouTube Music (login do Google etc.) a janela não tem barra de
+  // navegação: mostra só um botão para voltar, sem painel nem ponte.
+  if (location.hostname !== "music.youtube.com") {
+    const addBack = () => {
+      const back = document.createElement("button");
+      back.textContent = "← Voltar ao YouTube Music";
+      Object.assign(back.style, {
+        position: "fixed",
+        left: "16px",
+        bottom: "16px",
+        zIndex: "2147483647",
+        padding: "10px 16px",
+        borderRadius: "20px",
+        border: "none",
+        background: "#ff0033",
+        color: "#fff",
+        fontWeight: "700",
+        fontSize: "14px",
+        fontFamily: "Roboto, Arial, sans-serif",
+        cursor: "pointer",
+        boxShadow: "0 4px 12px rgba(0,0,0,.5)",
+      });
+      back.addEventListener("click", () => {
+        location.href = "https://music.youtube.com/";
+      });
+      document.body.append(back);
+    };
+    if (document.body) addBack();
+    else document.addEventListener("DOMContentLoaded", addBack, { once: true });
+    return;
+  }
+
   // O YouTube Music pede confirmação ("Sair do site?") antes de sair da página,
   // o que travava a troca de faixa da sala. Este script roda antes dos scripts
   // da página, então impede que eles registrem esse aviso.
@@ -333,6 +365,38 @@
   };
   document.addEventListener("click", queueAddFromMenu, true);
 
+  // ------------------------------------------------- som de mensagem
+
+  const chatSoundOn = () => localStorage.getItem("ytmt.chatSound") !== "off";
+
+  // "Plim" curto de duas notas, gerado na hora (sem arquivo de áudio).
+  let audioCtx = null;
+  const chime = () => {
+    try {
+      audioCtx = audioCtx || new AudioContext();
+      if (audioCtx.state === "suspended") audioCtx.resume();
+      const t0 = audioCtx.currentTime;
+      [
+        [880, 0],
+        [1318.5, 0.11],
+      ].forEach(([freq, delay]) => {
+        const osc = audioCtx.createOscillator();
+        const gain = audioCtx.createGain();
+        osc.type = "sine";
+        osc.frequency.value = freq;
+        const start = t0 + delay;
+        gain.gain.setValueAtTime(0, start);
+        gain.gain.linearRampToValueAtTime(0.18, start + 0.015);
+        gain.gain.exponentialRampToValueAtTime(0.0001, start + 0.35);
+        osc.connect(gain).connect(audioCtx.destination);
+        osc.start(start);
+        osc.stop(start + 0.4);
+      });
+    } catch (e) {
+      console.warn("[ytm-together] som de mensagem:", e);
+    }
+  };
+
   let ui = null;
 
   const buildPanel = () => {
@@ -340,7 +404,7 @@
       "button",
       {
         position: "fixed",
-        right: "20px",
+        left: "16px", // à direita, cobria o controle de volume do player
         bottom: "90px",
         zIndex: "10000",
         padding: "10px 16px",
@@ -357,7 +421,7 @@
     );
     const panel = el("div", {
       position: "fixed",
-      right: "20px",
+      left: "16px",
       bottom: "140px",
       zIndex: "10000",
       width: "320px",
@@ -375,6 +439,11 @@
     });
     toggle.addEventListener("click", () => {
       panel.style.display = panel.style.display === "none" ? "block" : "none";
+      if (panel.style.display === "block") {
+        unread = 0;
+        render();
+        ui.chatList.scrollTop = ui.chatList.scrollHeight;
+      }
     });
 
     const title = el("div", { fontSize: "16px", fontWeight: "700", marginBottom: "8px" }, "Ouvir Juntos");
@@ -382,18 +451,18 @@
 
     // Fora de sala
     const outView = el("div");
-    const server = input("ws://IP-DO-HOST:7878/ws", "ytmt.server", "ws://127.0.0.1:7878/ws");
     const name = input("Seu nome", "ytmt.name", "");
     const create = el("button", buttonStyle, "Criar sala");
+    // Quem cria a sala hospeda no próprio PC; para entrar, basta o IP de quem criou.
+    const server = input("IP de quem criou a sala (ex.: 26.12.34.56)", "ytmt.host", "");
     const code = input("Código da sala (ex.: ABC234)", null, "");
     const join = el("button", ghostButton, "Entrar na sala");
     outView.append(
-      el("div", { color: "#aaa", fontSize: "12px" }, "Servidor"),
-      server,
-      el("div", { color: "#aaa", fontSize: "12px", marginTop: "6px" }, "Seu nome"),
+      el("div", { color: "#aaa", fontSize: "12px" }, "Seu nome"),
       name,
       create,
       el("div", { color: "#aaa", fontSize: "12px", margin: "10px 0 2px" }, "ou entre na sala de um amigo"),
+      server,
       code,
       join
     );
@@ -402,6 +471,30 @@
     const inView = el("div", { display: "none" });
     const codeLabel = el("div", { fontSize: "26px", fontWeight: "700", letterSpacing: "3px", margin: "4px 0" });
     const copy = el("button", ghostButton, "Copiar código");
+    // Só para quem hospeda: o IP que os amigos digitam para entrar.
+    const hostBox = el("div", {
+      display: "none",
+      margin: "8px 0",
+      padding: "8px 10px",
+      borderRadius: "8px",
+      background: "#1d1d1d",
+      fontSize: "13px",
+    });
+    const hostList = el("div", { fontWeight: "700", margin: "4px 0", userSelect: "text" });
+    const copyIp = el("button", { ...ghostButton, margin: "4px 0 0" }, "Copiar IP");
+    hostBox.append(
+      el("div", { color: "#aaa", fontSize: "12px" }, "Seus amigos entram com o código e este IP:"),
+      hostList,
+      copyIp
+    );
+    copyIp.addEventListener("click", () => {
+      const ip = ((room.host_addresses || [])[0] || "").split(" ")[0];
+      if (!ip) return;
+      navigator.clipboard.writeText(ip).then(
+        () => setStatus("IP copiado!"),
+        () => setStatus("Não consegui copiar", true)
+      );
+    });
     const role = el("div", { color: "#aaa", margin: "6px 0" });
 
     // Quem controla (o host escolhe)
@@ -433,7 +526,73 @@
     );
 
     const leave = el("button", { ...ghostButton, marginTop: "12px" }, "Sair da sala");
-    inView.append(codeLabel, copy, role, modeBox, members, queueTitle, queueEmpty, queueList, playNext, link, enqueue, hint, leave);
+    // Votação para pular (qualquer um vota; com a maioria, pula)
+    const voteSkip = el("button", { ...ghostButton, marginTop: "6px" }, "👎 Votar para pular");
+
+    // Chat
+    const chatTitle = el("div", {
+      display: "flex",
+      justifyContent: "space-between",
+      alignItems: "center",
+      fontWeight: "700",
+      marginTop: "12px",
+    });
+    const soundToggle = el("button", {
+      border: "none",
+      background: "none",
+      color: "#fff",
+      cursor: "pointer",
+      fontSize: "15px",
+      padding: "0 4px",
+    });
+    const paintSound = () => {
+      soundToggle.textContent = chatSoundOn() ? "🔔" : "🔕";
+      soundToggle.title = chatSoundOn() ? "Som de mensagem ligado (clique para desligar)" : "Som de mensagem desligado (clique para ligar)";
+    };
+    soundToggle.addEventListener("click", () => {
+      localStorage.setItem("ytmt.chatSound", chatSoundOn() ? "off" : "on");
+      paintSound();
+      if (chatSoundOn()) chime(); // amostra do som
+    });
+    paintSound();
+    chatTitle.append(el("span", null, "Chat"), soundToggle);
+    const chatList = el("div", {
+      maxHeight: "160px",
+      overflowY: "auto",
+      margin: "6px 0",
+      padding: "6px 8px",
+      borderRadius: "8px",
+      background: "#1d1d1d",
+      fontSize: "13px",
+      lineHeight: "1.35",
+      wordBreak: "break-word",
+    });
+    const chatRow = el("div", { display: "flex", gap: "6px", alignItems: "center" });
+    const chatInput = input("Mensagem", null, "");
+    chatInput.maxLength = 500;
+    const chatSend = el("button", { ...buttonStyle, width: "auto", padding: "8px 14px" }, "Enviar");
+    chatRow.append(chatInput, chatSend);
+
+    inView.append(
+      codeLabel,
+      copy,
+      hostBox,
+      role,
+      modeBox,
+      members,
+      voteSkip,
+      queueTitle,
+      queueEmpty,
+      queueList,
+      playNext,
+      link,
+      enqueue,
+      hint,
+      chatTitle,
+      chatList,
+      chatRow,
+      leave
+    );
 
     panel.append(title, outView, inView, status);
     document.body.append(toggle, panel);
@@ -455,13 +614,13 @@
     };
 
     const saveFields = () => {
-      localStorage.setItem("ytmt.server", server.value.trim());
+      localStorage.setItem("ytmt.host", server.value.trim());
       localStorage.setItem("ytmt.name", name.value.trim());
     };
 
     create.addEventListener("click", () => {
       saveFields();
-      busy(invoke("room_create", { server: server.value, name: name.value }), "Conectando...");
+      busy(invoke("room_create", { name: name.value }), "Criando a sala...");
     });
     join.addEventListener("click", () => {
       saveFields();
@@ -503,7 +662,41 @@
       }
     });
 
-    ui = { toggle, outView, inView, codeLabel, role, modeBox, modeHost, modeAll, members, queueEmpty, queueList, playNext, setStatus };
+    voteSkip.addEventListener("click", () => report_(invoke("room_vote_skip")));
+    const sendChat = () => {
+      const text = chatInput.value.trim();
+      if (!text) return;
+      invoke("room_chat", { text }).then(
+        () => (chatInput.value = ""),
+        (e) => setStatus(String(e), true)
+      );
+    };
+    chatSend.addEventListener("click", sendChat);
+    // O `input` já impede que as teclas cheguem ao YouTube Music; o Enter envia.
+    chatInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") sendChat();
+    });
+
+    ui = {
+      toggle,
+      hostBox,
+      hostList,
+      panel,
+      outView,
+      inView,
+      codeLabel,
+      role,
+      modeBox,
+      modeHost,
+      modeAll,
+      members,
+      voteSkip,
+      queueEmpty,
+      queueList,
+      playNext,
+      chatList,
+      setStatus,
+    };
     render();
   };
 
@@ -535,11 +728,16 @@
     const inRoom = !!room.code;
     ui.outView.style.display = inRoom ? "none" : "block";
     ui.inView.style.display = inRoom ? "block" : "none";
-    ui.toggle.textContent = inRoom ? `👥 Sala · ${room.members.length}` : "👥 Sala";
+    ui.toggle.textContent = inRoom
+      ? `👥 Sala · ${room.members.length}` + (unread ? ` · 💬 ${unread}` : "")
+      : "👥 Sala";
     if (room.error) ui.setStatus(room.error, true);
     if (!inRoom) return;
 
     ui.codeLabel.textContent = room.code;
+    const addrs = room.host_addresses || [];
+    ui.hostBox.style.display = addrs.length ? "block" : "none";
+    ui.hostList.replaceChildren(...addrs.map((a) => el("div", null, a)));
     const everyone = room.mode === "everyone";
     ui.role.textContent = room.is_host
       ? everyone
@@ -571,6 +769,45 @@
     ui.queueEmpty.style.display = queue.length ? "none" : "block";
     ui.queueList.replaceChildren(...queue.map(queueItem));
     ui.playNext.style.display = room.can_control && queue.length ? "block" : "none";
+
+    const votes = room.skip_votes || [];
+    const voted = votes.includes(room.you);
+    ui.voteSkip.textContent = votes.length
+      ? `👎 Pular: ${votes.length} de ${room.skip_needed} votos` + (voted ? " (você votou)" : "")
+      : "👎 Votar para pular";
+    ui.voteSkip.disabled = voted;
+    ui.voteSkip.style.opacity = voted ? "0.6" : "1";
+
+    const chat = room.chat || [];
+    const atBottom = ui.chatList.scrollHeight - ui.chatList.scrollTop - ui.chatList.clientHeight < 30;
+    ui.chatList.replaceChildren(
+      ...(chat.length
+        ? chat.map((c) => {
+            const line = el("div", { padding: "2px 0" });
+            const who = c.from === room.you ? "você" : c.name;
+            line.append(el("span", { fontWeight: "700", color: c.from === room.you ? "#9ecbff" : "#fff" }, who + ": "), el("span", null, c.text));
+            return line;
+          })
+        : [el("div", { color: "#888" }, "Nenhuma mensagem ainda.")])
+    );
+    if (atBottom) ui.chatList.scrollTop = ui.chatList.scrollHeight;
+  };
+
+  // Mensagens que chegaram com o painel fechado (desde que a página abriu).
+  let unread = 0;
+  let chatTotal = null;
+
+  // A sala votou para pular e a fila está vazia: o host pula no próprio player,
+  // e a próxima do "a seguir" vai para todos.
+  const skipTrack = () => {
+    const next = document.querySelector("ytmusic-player-bar .next-button");
+    if (next) {
+      next.click();
+    } else {
+      const player = document.getElementById("movie_player");
+      if (player && player.nextVideo) player.nextVideo();
+    }
+    if (ui) ui.setStatus("A sala votou: pulando a música");
   };
 
   // ------------------------------------------------- chamados pelo Rust
@@ -580,8 +817,21 @@
       const gotControl = view && view.can_control && !room.can_control;
       room = view || room;
       if (gotControl) last = null; // força o envio imediato do player
+      // O histórico guarda só as últimas 50; `chat_total` conta todas.
+      const chat = room.chat || [];
+      const total = room.chat_total || 0;
+      if (chatTotal !== null && total > chatTotal) {
+        const fresh = chat.slice(Math.max(0, chat.length - (total - chatTotal)));
+        const fromOthers = fresh.filter((c) => c.from !== room.you).length;
+        if (fromOthers) {
+          if (chatSoundOn()) chime();
+          if (ui && ui.panel.style.display === "none") unread += fromOthers;
+        }
+      }
+      chatTotal = total;
       render();
     },
+    onSkip: skipTrack,
     onTarget(t) {
       target = t;
       const key = targetKey(t);

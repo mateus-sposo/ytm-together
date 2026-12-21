@@ -24,9 +24,51 @@ struct Room {
     mode: ControlMode,
     queue: VecDeque<QueueItem>,
     next_item_id: u64,
+    /// Quem votou para pular a música atual.
+    skip_votes: Vec<MemberId>,
 }
 
 impl Room {
+    /// Maioria simples: mais da metade da sala.
+    fn votes_needed(&self) -> usize {
+        self.members.len() / 2 + 1
+    }
+
+    fn skip_votes_msg(&self) -> ServerMessage {
+        ServerMessage::SkipVotes {
+            votes: self.skip_votes.clone(),
+            needed: self.votes_needed(),
+        }
+    }
+
+    /// A música mudou: os votos da anterior não valem mais.
+    fn clear_votes(&mut self, out: &mut Outbox) {
+        if !self.skip_votes.is_empty() {
+            self.skip_votes.clear();
+            let msg = self.skip_votes_msg();
+            self.broadcast(out, None, &msg);
+        }
+    }
+
+    /// Depois de um voto ou de alguém sair: pula se a maioria votou, senão
+    /// mostra a contagem a todos.
+    fn settle_votes(&mut self, now: ServerMillis, out: &mut Outbox) {
+        if self.skip_votes.is_empty() {
+            return;
+        }
+        if self.skip_votes.len() < self.votes_needed() {
+            let msg = self.skip_votes_msg();
+            self.broadcast(out, None, &msg);
+            return;
+        }
+        // Com fila, pula para a próxima dela; sem fila, só o player do host
+        // conhece o próximo do "a seguir".
+        if !self.advance(now, out) {
+            out.push((self.host, ServerMessage::SkipRequested));
+            self.clear_votes(out);
+        }
+    }
+
     fn member_list(&self) -> Vec<Member> {
         self.members
             .iter()
@@ -86,6 +128,7 @@ impl Room {
         self.broadcast(out, None, &ServerMessage::PlaybackChanged { playback, by: None });
         let queue = self.queue_list();
         self.broadcast(out, None, &ServerMessage::QueueChanged { queue });
+        self.clear_votes(out);
         true
     }
 }
@@ -144,6 +187,7 @@ impl Rooms {
             ClientMessage::Enqueue { track, next } => self.enqueue(from, track, next),
             ClientMessage::RemoveFromQueue { item_id } => self.remove_from_queue(from, item_id),
             ClientMessage::PlayNext => self.play_next(from, now),
+            ClientMessage::VoteSkip => self.vote_skip(from, now),
             ClientMessage::Chat { text } => self.chat(from, &text),
         }
     }
@@ -159,6 +203,9 @@ impl Rooms {
         for room in self.rooms.values_mut() {
             if !room.queue.is_empty() && room.track_ending(now, 0) {
                 room.advance(now, &mut out);
+            } else if !room.skip_votes.is_empty() && room.skip_votes.len() >= room.votes_needed() {
+                // Alguém saiu e os votos restantes já são maioria.
+                room.settle_votes(now, &mut out);
             }
         }
         out
@@ -198,6 +245,7 @@ impl Rooms {
             mode: ControlMode::default(),
             queue: VecDeque::new(),
             next_item_id: 1,
+            skip_votes: Vec::new(),
         };
         out.push((
             from,
@@ -259,6 +307,11 @@ impl Rooms {
                 queue: room.queue_list(),
             },
         ));
+        if !room.skip_votes.is_empty() {
+            // Com mais gente, a maioria necessária muda.
+            let msg = room.skip_votes_msg();
+            room.broadcast(&mut out, None, &msg);
+        }
         self.member_room.insert(from, code);
         out
     }
@@ -283,6 +336,13 @@ impl Rooms {
         }
         let members = room.member_list();
         room.broadcast(&mut out, None, &ServerMessage::MembersChanged { members });
+        // Com menos gente, o voto de quem saiu deixa de contar e a maioria
+        // muda; se ela já foi atingida, o `tick` pula.
+        room.skip_votes.retain(|v| *v != id);
+        if !room.skip_votes.is_empty() {
+            let msg = room.skip_votes_msg();
+            room.broadcast(&mut out, None, &msg);
+        }
         out
     }
 
@@ -325,6 +385,9 @@ impl Rooms {
             by: Some(from),
         };
         room.broadcast(&mut out, Some(from), &msg);
+        if new_track {
+            room.clear_votes(&mut out);
+        }
         out
     }
 
@@ -399,6 +462,22 @@ impl Rooms {
         if !room.advance(now, &mut out) {
             return error(from, "a fila está vazia");
         }
+        out
+    }
+
+    fn vote_skip(&mut self, from: MemberId, now: ServerMillis) -> Outbox {
+        let Some(room) = self.room_of(from) else {
+            return error(from, "você não está em uma sala");
+        };
+        if room.playback.track.is_none() {
+            return error(from, "nada tocando para pular");
+        }
+        if room.skip_votes.contains(&from) {
+            return error(from, "você já votou para pular esta música");
+        }
+        room.skip_votes.push(from);
+        let mut out = Vec::new();
+        room.settle_votes(now, &mut out);
         out
     }
 
@@ -657,6 +736,74 @@ mod tests {
         }
         let out = rooms.handle(999, ClientMessage::JoinRoom { code, name: "Extra".into() }, 0, &mut codes());
         assert!(is_error(&out, 999));
+    }
+
+    fn host_plays(rooms: &mut Rooms, id: &str) {
+        let msg = ClientMessage::SetPlayback {
+            track: Some(track(id, 200_000)),
+            playing: true,
+            position_ms: 0,
+        };
+        rooms.handle(1, msg, 0, &mut codes());
+    }
+
+    fn votes(out: &Outbox, to: MemberId) -> Option<(usize, usize)> {
+        out.iter().rev().find_map(|(id, m)| match m {
+            ServerMessage::SkipVotes { votes, needed } if *id == to => Some((votes.len(), *needed)),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn skip_needs_majority_and_asks_host_without_queue() {
+        let (mut rooms, code) = setup();
+        rooms.handle(3, ClientMessage::JoinRoom { code, name: "Bia".into() }, 0, &mut codes());
+        // Nada tocando: não há o que pular.
+        assert!(is_error(&rooms.handle(2, ClientMessage::VoteSkip, 0, &mut codes()), 2));
+        host_plays(&mut rooms, "aaa");
+
+        // 3 pessoas: precisa de 2 votos.
+        let out = rooms.handle(2, ClientMessage::VoteSkip, 0, &mut codes());
+        assert_eq!(votes(&out, 3), Some((1, 2)));
+        assert!(is_error(&rooms.handle(2, ClientMessage::VoteSkip, 0, &mut codes()), 2));
+
+        // Segundo voto, fila vazia: o host pula no player dele.
+        let out = rooms.handle(3, ClientMessage::VoteSkip, 0, &mut codes());
+        assert!(out.iter().any(|(to, m)| *to == 1 && matches!(m, ServerMessage::SkipRequested)));
+        assert!(!out.iter().any(|(to, m)| *to != 1 && matches!(m, ServerMessage::SkipRequested)));
+        assert_eq!(votes(&out, 2), Some((0, 2)));
+    }
+
+    #[test]
+    fn skip_with_queue_plays_next_and_votes_reset_on_new_track() {
+        let (mut rooms, _) = setup();
+        host_plays(&mut rooms, "aaa");
+        rooms.handle(2, ClientMessage::Enqueue { track: track("qqq", 0), next: false }, 0, &mut codes());
+        // 2 pessoas: precisa das duas.
+        let out = rooms.handle(2, ClientMessage::VoteSkip, 0, &mut codes());
+        assert_eq!(votes(&out, 1), Some((1, 2)));
+        // A música mudou: o voto antigo não vale mais.
+        host_plays(&mut rooms, "bbb");
+        let out = rooms.handle(2, ClientMessage::VoteSkip, 0, &mut codes());
+        assert_eq!(votes(&out, 1), Some((1, 2)));
+        let out = rooms.handle(1, ClientMessage::VoteSkip, 0, &mut codes());
+        assert_eq!(now_playing(&out, 2), Some(("qqq".into(), None)));
+        assert_eq!(votes(&out, 2), Some((0, 2)));
+    }
+
+    #[test]
+    fn leaving_can_complete_the_majority() {
+        let (mut rooms, code) = setup();
+        rooms.handle(3, ClientMessage::JoinRoom { code, name: "Bia".into() }, 0, &mut codes());
+        host_plays(&mut rooms, "aaa");
+        rooms.handle(2, ClientMessage::VoteSkip, 0, &mut codes());
+        // Bia sai: com 2 pessoas, 1 voto ainda não é maioria.
+        let out = rooms.disconnect(3);
+        assert_eq!(votes(&out, 1), Some((1, 2)));
+        assert!(rooms.tick(1_000).is_empty());
+        // O host vota: maioria.
+        let out = rooms.handle(1, ClientMessage::VoteSkip, 0, &mut codes());
+        assert!(out.iter().any(|(to, m)| *to == 1 && matches!(m, ServerMessage::SkipRequested)));
     }
 
     #[test]

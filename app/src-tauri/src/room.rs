@@ -11,6 +11,7 @@
 //! marcado como "já enviado", e enquanto o player ainda está indo para a faixa
 //! do alvo nada é enviado.
 
+use std::collections::VecDeque;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use futures_util::{SinkExt, StreamExt};
@@ -30,6 +31,8 @@ use crate::AppState;
 /// Mensagens esperando envio. O player manda no máximo uma por segundo; se a
 /// fila encher, a conexão está travada e a mensagem é descartada com aviso.
 const OUT_QUEUE: usize = 32;
+/// Mensagens do chat guardadas para mostrar depois que a página recarrega.
+const CHAT_HISTORY: usize = 50;
 /// Salto de posição (ms) considerado um seek, que é reenviado.
 const SEEK_TOLERANCE_MS: i64 = 2_000;
 /// Tempo para o player chegar à faixa do alvo (recarregar a página, anúncio curto).
@@ -59,7 +62,25 @@ pub struct RoomView {
     /// Pode trocar, pausar e pular (host, ou todos no modo `Everyone`).
     pub can_control: bool,
     pub queue: Vec<QueueItem>,
+    /// Quem votou para pular a música atual, e quantos votos são precisos.
+    pub skip_votes: Vec<MemberId>,
+    pub skip_needed: usize,
+    /// Últimas mensagens do chat (a página recarrega a cada faixa, então o
+    /// histórico fica aqui).
+    pub chat: VecDeque<ChatLine>,
+    /// Quantas mensagens chegaram desde que você entrou (para contar as não lidas).
+    pub chat_total: u64,
+    /// Se você hospeda a sala: os IPs deste PC para passar aos amigos.
+    pub host_addresses: Vec<String>,
     pub error: Option<String>,
+}
+
+/// Uma mensagem do chat da sala.
+#[derive(Debug, Clone, Serialize)]
+pub struct ChatLine {
+    pub from: MemberId,
+    pub name: String,
+    pub text: String,
 }
 
 impl RoomView {
@@ -155,8 +176,11 @@ impl Target {
 pub struct Sent {
     video_id: Option<String>,
     playing: bool,
-    /// Instante local em que a faixa "começou" (agora - posição).
+    /// Instante local em que a faixa "começou" (agora - posição). Só vale
+    /// tocando: pausado, ele anda com o relógio.
     start_ms: i64,
+    /// Posição; é o que se compara com a faixa pausada.
+    position_ms: u64,
     duration_ms: u64,
 }
 
@@ -166,6 +190,7 @@ impl Sent {
             video_id: t.video_id.clone(),
             playing: t.playing,
             start_ms: t.at_local_ms - t.position_ms as i64,
+            position_ms: t.position_ms,
             duration_ms: t.duration_ms,
         }
     }
@@ -223,6 +248,7 @@ pub fn should_send(ctx: &SendContext<'_>, np: &NowPlaying, now_ms: i64) -> Optio
         video_id: np.video_id.clone(),
         playing: np.playing,
         start_ms: now_ms - np.position_ms as i64,
+        position_ms: np.position_ms,
         duration_ms: np.duration_ms,
     };
     let changed = match ctx.last {
@@ -230,7 +256,9 @@ pub fn should_send(ctx: &SendContext<'_>, np: &NowPlaying, now_ms: i64) -> Optio
         Some(l) => {
             l.video_id != next.video_id
                 || l.playing != next.playing
-                || (l.start_ms - next.start_ms).abs() > SEEK_TOLERANCE_MS
+                // Tocando, um salto muda o início; pausado, muda a posição.
+                || (next.playing && (l.start_ms - next.start_ms).abs() > SEEK_TOLERANCE_MS)
+                || (!next.playing && (l.position_ms as i64 - next.position_ms as i64).abs() > SEEK_TOLERANCE_MS)
                 // Faixa vinda da fila chega sem duração: quem toca informa.
                 || (l.duration_ms == 0 && next.duration_ms > 0)
         }
@@ -472,6 +500,9 @@ fn handle(app: &AppHandle, generation: u64, msg: ServerMessage) -> bool {
             room.view.members = members;
             room.view.mode = mode;
             room.view.queue = queue;
+            room.view.skip_votes.clear();
+            room.view.chat.clear();
+            room.view.chat_total = 0;
             room.view.error = None;
             room.view.update_roles();
             if playback.track.is_some() {
@@ -531,8 +562,22 @@ fn handle(app: &AppHandle, generation: u64, msg: ServerMessage) -> bool {
             println!("[sala] você saiu da sala");
             return false;
         }
-        ServerMessage::Chat { name, text, .. } => {
+        ServerMessage::Chat { from, name, text } => {
             println!("[sala] {name}: {text}");
+            if room.view.chat.len() >= CHAT_HISTORY {
+                room.view.chat.pop_front();
+            }
+            room.view.chat.push_back(ChatLine { from, name, text });
+            room.view.chat_total += 1;
+        }
+        ServerMessage::SkipVotes { votes, needed } => {
+            room.view.skip_votes = votes;
+            room.view.skip_needed = needed;
+        }
+        ServerMessage::SkipRequested => {
+            println!("[sala] a sala votou para pular");
+            drop(room);
+            eval_in_page(app, "window.__ytmTogether && window.__ytmTogether.onSkip()".into());
             return true;
         }
         ServerMessage::Error { message } => {
@@ -632,6 +677,21 @@ mod tests {
         assert!(should_send(&c, &np("aaa", false, 5_000), 15_000).is_some());
         assert!(should_send(&c, &np("bbb", true, 0), 15_000).is_some());
         assert!(should_send(&c, &np("aaa", true, 60_000), 15_000).is_some());
+    }
+
+    #[test]
+    fn paused_state_is_not_resent_as_time_passes() {
+        // Pausado em 31 s: a posição não anda, mas o relógio sim.
+        let paused = should_send(&ctx(None), &np("aaa", false, 31_000), 10_000).unwrap();
+        let c = ctx(Some(&paused));
+        assert!(should_send(&c, &np("aaa", false, 31_000), 60_000).is_none());
+        // O mesmo vale para um estado pausado recebido da sala.
+        let t = target("aaa", false, 31_000, 10_000, 200_000);
+        let received = Sent::from_target(&t);
+        let c = ctx(Some(&received));
+        assert!(should_send(&c, &np("aaa", false, 31_000), 60_000).is_none());
+        // Mover a barra com a música pausada é um seek: envia.
+        assert!(should_send(&c, &np("aaa", false, 90_000), 60_000).is_some());
     }
 
     #[test]
